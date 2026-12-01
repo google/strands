@@ -55,6 +55,20 @@ See the [docs](docs/) directory for the following guides:
 -   [**Roadmap**](docs/roadmap.md): Planned features, architectural goals, and
     JDK tracking.
 
+### Reference
+
+See [docs/reference/](docs/reference/index.md) for the technical reference:
+
+-   [**Reference Hub**](docs/reference/index.md): Overview of specifications,
+    API design, and illustrative examples.
+-   [**Specifications**](docs/reference/spec/index.md): Normative semantic
+    contracts and invariants (`[CORE-*]`, `[COMP-*]`, `[ENV-*]`,
+    `[INTEROP-SPI-*]`, `[STREAM-*]`, `[TEST-RULE-*]`).
+-   [**API Design**](docs/reference/api-design.md): Java surface bindings and
+    signatures.
+-   [**Spec API Examples**](docs/reference/spec-api-examples/index.md):
+    Non-normative Java snippets anchored to specification invariants.
+
 ## Links
 
 Access project resources and report issues using the following links:

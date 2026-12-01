@@ -1,0 +1,49 @@
+# Strands Normative Specifications
+
+This directory contains the normative semantic specifications for **Strands**
+(`com.google.async.strands`), grounded in the non-normative
+[Guiding Principles](core.md#guiding-principles-non-normative) in `core.md`.
+Each invariant has a stable bracketed identifier (such as `[CORE-EXEC-1]`,
+`[COMP-FIRST-1]`, `[ENV-CTX-1]`, `[INTEROP-SPI-SCOPE-1]`, `[STREAM-EMIT-2]`, or
+`[TEST-RULE-1]`) for traceability across specifications, implementation reviews,
+and conformance tests.
+
+## Specification Documents
+
+| Specification | Invariant Prefixes | Scope |
+| :--- | :--- | :--- |
+| [**Core Specification**](core.md) | `[CORE-EXEC-*]`, `[CORE-SCOPE-*]`, `[CORE-STRAND-*]`, `[CORE-FAIL-*]` | Execution trees, single-execution permit, structured scopes, strand lifecycle, deadlines, cancellation, and failure/outcome semantics. |
+| **Multi-Strand Composition Specification** (`composition.md`) | `[COMP-*]` | *(planned)* |
+| **Environment, Logical Context & Observability Specification** (`environment.md`) | `[ENV-*]` | *(planned)* |
+| **Cross-Runtime Interoperability SPI Specification** (`interop-spi.md`) | `[INTEROP-SPI-*]` | *(planned)* |
+| **Streaming & Gatherers Specification** (`streams.md`) | `[STREAM-*]` | *(planned)* |
+| **Testing Specification** (`testing.md`) | `[TEST-RULE-*]` | *(planned)* |
+
+*(Planned companion ecosystem adapter specifications — such as Kotlin Coroutines
+and RxJava 3 interoperability — will be added to this index as those adapters
+graduate.)*
+
+## Companion API Examples *(Non-Normative)*
+
+Illustrative Java API examples anchored to the `[ID]` invariants above live in
+[`spec-api-examples/`](../spec-api-examples/index.md) (specs in this directory
+remain the sole normative authority):
+
+* [**Core API Examples**](../spec-api-examples/core.md) (`[CORE-*]`)
+* **Environment, Context & Observability Examples**
+  (`environment.md`, *planned*)
+* **Cross-Runtime Interop SPI Examples** (`interop-spi.md`, *planned*)
+* **Streaming & Gatherers Examples** (`streams.md`, *planned*)
+* **Multi-Strand Composition Examples** (`composition.md`, *planned*)
+* **Testing Harness Examples** (`testing.md`, *planned*)
+
+## Related Documentation
+
+* [**API Design & Java Surface Binding**](../api-design.md): How the semantic
+  constructs in `spec/*.md` map onto Java types and method signatures.
+* **Design Decisions & Kotlin Divergences** (`design-decisions.md`, *planned*)
+* **Implementation Architecture** (`architecture.md`, *planned*)
+* [**Reference Hub**](../index.md): Overview of all Strands reference
+  documents.
+* **User Guide** (`docs/index.md`): Task-oriented guides and idioms for writing
+  concurrent code with Strands.
