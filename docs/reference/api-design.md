@@ -2,8 +2,8 @@
 
 This document specifies how the domain concepts and normative invariants in
 [`spec/core.md`](spec/core.md), `spec/composition.md`,
-`spec/environment.md`,
-`spec/interop-spi.md`,
+[`spec/environment.md`](spec/environment.md),
+[`spec/interop-spi.md`](spec/interop-spi.md),
 `spec/streams.md`, and `spec/testing.md`
 map onto concrete Java types, method signatures, exception contracts, and
 configuration hooks in Strands. Illustrative non-normative Java snippets for the
@@ -26,8 +26,8 @@ in [`spec/core.md`](spec/core.md)); this document binds Java types onto each
 tier:
 
 1. **Foundation** ([`core.md`](spec/core.md),
-   `environment.md`,
-   `interop-spi.md` — Execution Trees, Scopes, Strands,
+   [`environment.md`](spec/environment.md),
+   [`interop-spi.md`](spec/interop-spi.md) — Execution Trees, Scopes, Strands,
    Outcomes, Environment hooks, and Cross-Runtime Interop SPI) → Java surface:
    `Strands`, `Strand<T>`, `StrandsFuture<T>`, `Result<T>`, `Environment`,
    `EventListener`, `TimingMode`, `ContextPropagationOperator`, and
@@ -130,8 +130,8 @@ Ordered from everyday application APIs to specialized hooks and interop SPI:
 | **§6. Multi-Strand Composition** | `StrandCompositions` (`allSuccessful`, `firstSuccessful`, `allCompleted`) | `spec/composition.md` |
 | **§7. Streams & Gatherers** | `StrandStreams`, `Emitter<T>`, `EmitterStreamConfig`, `StrandGatherers`, `GathererConfig` | `spec/streams.md` |
 | **§8. JUnit 4 Testing Harness** | `StrandsRule` (`@StrandsRule.InStrand`), `StrandsRuleConfig`, `StrandsAsserts` | `spec/testing.md` |
-| **§9. Environment & Hooks** | `Environment`, `EnvironmentOverlayConfig`, `EnvironmentProvider`, `ContextPropagationOperator`, `EventListener`, `TimingMode` | `spec/environment.md` |
-| **§10. Cross-Runtime Interop SPI** | `StrandsInterop` (`ScopeHandle`, `ExecutionTreeHandle`, `Attachment`, `AttachmentFactory`) | `spec/interop-spi.md` |
+| **§9. Environment & Hooks** | `Environment`, `EnvironmentOverlayConfig`, `EnvironmentProvider`, `ContextPropagationOperator`, `EventListener`, `TimingMode` | [`spec/environment.md`](spec/environment.md) |
+| **§10. Cross-Runtime Interop SPI** | `StrandsInterop` (`ScopeHandle`, `ExecutionTreeHandle`, `Attachment`, `AttachmentFactory`) | [`spec/interop-spi.md`](spec/interop-spi.md) |
 
 ---
 
@@ -549,3 +549,320 @@ and `ifFailed` take non-throwing `Consumer` as lightweight taps per §1.2 #9.
 | **Chaining: Selective Rethrow** | `@CanIgnoreReturnValue Result<T> throwIf(Class<E>) throws E`<br>`@CanIgnoreReturnValue Result<T> throwIf(Class<E>, Function<? super E, ? extends X>) throws X`<br>`@CanIgnoreReturnValue Result<T> throwIf(Predicate<? super Throwable>, Function<? super Throwable, ? extends X>) throws X` | On matching failure, rethrows the matched `E` directly (1-arg) or throws the exception returned by the function (2-arg); returns `this` on `Ok` or non-matching failure. |
 | **Terminal Unwrappers (`get*` & `fold`)** | `T get()`<br>`T getOrDefault(T defaultValue)`<br>`T getOrElse(Transform<? super Throwable, ? extends T, X>) throws X`<br>`T getOrThrow(Function<? super Throwable, ? extends X>) throws X`<br>`R fold(Transform<? super T, ? extends R, X>, Transform<? super Throwable, ? extends R, Y>) throws X, Y` | Exit `Result<T>` directly to `T` (or `R`): `get()` throws `FailedTaskException.wrap(failure())`; `getOrDefault` / `getOrElse` return fallback `T`; `getOrThrow` throws translated `X`; `fold` collapses both branches into `R`. |
 
+---
+
+## 9. `Environment`, Discovery, Context, Observability & UEH (`[ENV-*]`)
+
+### 9.1 `Environment`, Discovery & Single-Base Policy Overlays (`[ENV-DEFAULT-1..2]`)
+
+Default `Environment` resolution runs lazily at most once per JVM via
+`java.util.ServiceLoader`, validating **strictly along the selected resolution
+path**, and is publicly accessible via `Environment.defaultEnvironment()`.
+Providers implement `EnvironmentProvider` and register under
+`META-INF/services/com.google.async.strands.EnvironmentProvider` (or JPMS
+`provides`) with either a public no-argument constructor or a `public static
+EnvironmentProvider provider()` factory method:
+
+```java
+@ThreadSafe
+public interface EnvironmentProvider {
+  enum Priority { PLATFORM, FRAMEWORK, APPLICATION }
+  Priority priority();
+  Environment get();
+}
+```
+
+1. **System Property Override
+   (`-Dcom.google.async.strands.defaultEnvironmentProvider`)**: Checked **first**
+   before unoverridden classpath scanning:
+   * `"none"` immediately selects the built-in minimal `Environment`, bypassing
+     provider discovery and validation completely.
+   * Any other non-blank string selects and validates **only** the named
+     registered `EnvironmentProvider` class (ignoring unrelated malformed or
+     colliding registrations on the classpath; throwing `IllegalStateException`
+     if unmatched or invalid; blank/whitespace-only values are treated as
+     unoverridden).
+2. **Unoverridden Discovery & Winning-Tier Uniqueness
+   (`EnvironmentProvider.Priority`)**: Validates classpath registrations
+   (rejecting misdeclarations under `META-INF/services/com.google.async.strands.Environment`
+   or `ServiceConfigurationError` with `IllegalStateException`), selects the
+   highest non-empty tier (`APPLICATION` > `FRAMEWORK` > `PLATFORM`), and
+   requires a unique provider strictly within that winning tier (ignoring
+   multiple providers in superseded lower tiers).
+3. **Single Instantiation & Retained Failure**: Only the winning provider's
+   `get()` is called once (rejecting `null` or thrown exceptions). Any
+   first-resolution failure is cached and rethrown wrapped in
+   `IllegalStateException` on subsequent lookups.
+
+**Single-Base Policy Overlay (`Environment.configureOverlay()`):** Following the
+Two-Road recipe pattern (§1.2), callers can selectively replace (or explicitly
+reset to built-in defaults) the four orthogonal policy knobs over any resolved
+base `Environment` while forwarding the base's `ContextPropagationOperator` and
+companion-spec hooks (`findAmbientExecutionTree()`, attachment factory) as an
+atomic platform bundle:
+
+```java
+@CheckReturnValue
+@ThreadSafe
+public final class EnvironmentOverlayConfig {
+  public EnvironmentOverlayConfig timingMode(TimingMode timingMode);
+  public EnvironmentOverlayConfig eventListener(EventListener eventListener);
+  public EnvironmentOverlayConfig unhandledExceptionHandler(
+      Environment.UnhandledExceptionHandler handler);
+  public EnvironmentOverlayConfig backingExecutor(Executor backingExecutor);
+  public EnvironmentOverlayConfig defaultBackingExecutor();
+  public Environment overlay(Environment base);
+}
+```
+
+* `EnvironmentOverlayConfig` is immutable and branchable; every knob rejects
+  `null` (`NullPointerException`), and all four knobs support explicit reset to
+  built-in defaults (`TimingMode.OFF`, `EventListener.EMPTY`,
+  `UnhandledExceptionHandler.DEFAULT`, `defaultBackingExecutor()`).
+* `.overlay(Environment base)` validates `base != null` and returns an immutable
+  `Environment` replacing only configured knobs and forwarding all unconfigured
+  knobs — plus the atomic platform bundle (`contextPropagationOperator()`,
+  `findAmbientExecutionTree()`, and attachment provider) — directly to `base`
+  (replace-or-forward only; no multi-listener teeing in v1).
+
+### 9.2 `ContextPropagationOperator` (`[ENV-CTX-1]`)
+
+Active Hook (`[ENV-HOOK-1]`) applied to newly started Managed Execution Virtual
+Threads and deferred continuations:
+
+```java
+@FunctionalInterface
+@ThreadSafe
+public interface ContextPropagationOperator extends UnaryOperator<Runnable> {
+  static ContextPropagationOperator identity();
+  @Override Runnable apply(Runnable runnable);
+  default ContextPropagationOperator captureCurrent();
+  default void discard(Runnable wrapped);
+}
+```
+
+* `apply(Runnable)`: Captures Logical Context on the calling thread and returns
+  a wrapper that installs it around the target `Runnable` and restores the
+  previous context unconditionally before returning.
+* `captureCurrent()`: Captures a reusable **Logical Context Snapshot** for
+  deferred execution (`StrandsInterop` `ScopeHandle`). The default
+  implementation invokes `apply(Runnable)` once on the calling thread and reuses
+  that wrapped `Runnable` across zero or more deferred executions; operators
+  whose `apply` returns a one-shot or reference-counted `Runnable` must override
+  `captureCurrent()` to snapshot once and construct a fresh,
+  non-discard-requiring wrapper on each `apply(Runnable)` call (`[ENV-CTX-1]`
+  #2).
+* `discard(Runnable)`: Optional release hook (no-op default, preserving
+  `@FunctionalInterface`) called on `apply(Runnable)` results that are never
+  executed (for example, pre-cancelled or synchronously failed launches) so
+  reference-counted tracers can release capture-time references cleanly
+  (`[ENV-CTX-1]` #1–#2).
+
+### 9.3 `EventListener` & `TimingMode` (`[ENV-OBS-1]`)
+
+Passive Hook (`[ENV-HOOK-1]`). `EventListener.UNTIMED_NANOS` equals `-1L`;
+`EventListener.EMPTY` is the no-op singleton. **All methods on `EventListener`
+provide `default` no-op implementations** so future observability hooks remain
+source- and binary-compatible. Both explicit Scopes and Strands follow one
+symmetric 3-event lifecycle (**Created → [Active Entry] → Completed**,
+guaranteeing `created == completed`; details in `[ENV-OBS-1]`):
+
+| Callback | Fired When | Duration Argument |
+| :--- | :--- | :--- |
+| `scopeCreate()` | Explicit Scope created (synchronously rejected launches emit 0 events) | — |
+| `scopeOpen(long delayNanos)` | Explicit Scope enters *Open* (omitted on short-circuited Top-Level Scopes) | Queue delay nanos on Top-Level Scopes, or `UNTIMED_NANOS` (inline Child Scopes & untimed trees) |
+| `scopeClose(long runtimeNanos)` | Explicit Scope reaches *Terminated* | Execution nanos if `scopeOpen` ran & timed, else `UNTIMED_NANOS` |
+| `strandCreate()` | Any Strand created (synchronously rejected launches emit 0 events) | — |
+| `strandStart(long delayNanos)` | Active Strand enters `RUNNING` (omitted on Immediate-Terminal Strands & `READY` Strands stopped before `RUNNING`) | Queue delay nanos on queued Strands, or `UNTIMED_NANOS` (non-queued & untimed trees) |
+| `strandComplete(long runtimeNanos, Strand.State state)` | Any Strand reaches Terminal `state` | Execution nanos if `strandStart` ran & timed, else `UNTIMED_NANOS` |
+
+* **`TimingMode`**: `TimingMode.OFF` passes `UNTIMED_NANOS`; `TimingMode.FULL`
+  measures every timed explicit Scope and Active Strand phase (per the table
+  above); `TimingMode.SAMPLE` samples once per Execution Tree (approximately
+  `1 / 128` probability).
+
+### 9.4 `Environment` Class Surface, UEH, Backing Executor & Ambient Lookup Hook
+
+`Environment` is the immutable per-Execution-Tree configuration object bundling
+observability, Logical Context propagation, unhandled-exception routing,
+optional backing-executor scheduling, and ambient-tree lookup
+(`[ENV-DEFAULT-1]`, `[ENV-HOOK-1]`):
+
+```java
+@ThreadSafe
+public abstract class Environment {
+  protected Environment() {}
+
+  public static Environment defaultEnvironment();
+  public static EnvironmentOverlayConfig configureOverlay();
+
+  public EventListener eventListener();                        // default: EventListener.EMPTY
+  public TimingMode timingMode();                              // default: TimingMode.OFF
+  public Optional<ContextPropagationOperator> contextPropagationOperator(); // default: empty
+  public UnhandledExceptionHandler unhandledExceptionHandler(); // default: DEFAULT (host UEH)
+  public Optional<Executor> backingExecutor();                 // default: empty
+  protected Optional<StrandsInterop.ExecutionTreeHandle> findAmbientExecutionTree(); // default: empty
+
+  @FunctionalInterface
+  @ThreadSafe
+  public interface UnhandledExceptionHandler {
+    UnhandledExceptionHandler DEFAULT = ...;
+    void handle(UnhandledSource source, Throwable cause);
+  }
+
+  public enum UnhandledSource {
+    UNDELIVERED_CANCELLATION_CLEANUP_FAILURE,
+    COMPANION_ATTACHMENT_CLOSE_FAILURE,
+    UNDELIVERED_STRAND_OUTCOME,
+    UNHANDLED_CONTINUATION_SLICE_FAILURE
+  }
+}
+```
+
+* **Why `public abstract class` (Not `interface`)**: Making `Environment` an
+  `abstract class` lets `findAmbientExecutionTree()` be **`protected`** so
+  callers outside `com.google.async.strands` cannot invoke the raw SPI hook
+  directly and must go through
+  `StrandsInterop.ambientExecutionTree([Environment])`.
+
+* **`UnhandledExceptionHandler` & `UnhandledSource` (`[ENV-ERR-1]`)**: Passive
+  Hook (`[ENV-HOOK-1]`) with `source` first and `cause` second (matching
+  `Thread.UncaughtExceptionHandler`), receiving the unwrapped `cause`
+  (`[CORE-FAIL-1]` #2) without exposing live Scope or Strand handles.
+* **`backingExecutor()` (`[ENV-SCHED-1]`)**: Optional custom backing `Executor`
+  for the tree's Virtual Thread scheduler (also configurable via
+  `Environment.configureOverlay().backingExecutor(Executor)`). Fails closed with
+  `UnsupportedOperationException` if custom Virtual Thread scheduling is
+  unavailable (`[CORE-EXEC-1]`) or `IllegalStateException` if the unsafe
+  parallel override is active. Intended for deterministic test harnesses and
+  specialized single-threaded bridges, not general production thread-pool
+  tuning.
+* **`protected findAmbientExecutionTree()` (`[INTEROP-SPI-DISCOVERY-1]`)**:
+  Out-of-Scope-only SPI hook invoked exclusively by
+  `StrandsInterop.ambientExecutionTree([Environment])` after verifying
+  `!Strands.inScope()`. Subclasses in any package override this method; a custom
+  cross-package delegating `Environment` wrapper forwards cleanly via
+  `return StrandsInterop.ambientExecutionTree(delegate);`.
+
+---
+
+## 10. Cross-Runtime Interoperability SPI (`StrandsInterop`)
+
+`StrandsInterop` consolidates cross-runtime interoperability into **two
+thread-safe handles** (`ScopeHandle` and `ExecutionTreeHandle`), pure read-only
+out-of-Scope ambient discovery, and tree-owned **Companion Attachments**, with
+zero request-discovery write hooks and zero rootless paired trees. Conditional
+`try*` and `findCurrent*` methods follow §1.2 #5's non-throwing refusal rules,
+while other methods throw `IllegalStateException` on caller-Scope precondition
+errors even when returning `Optional` for normal absence.
+
+### 10.1 Scope-Bound Handle (`ScopeHandle`, `[INTEROP-SPI-SCOPE-1]`)
+
+```java
+// On StrandsInterop:
+public static Optional<ScopeHandle> tryCaptureOpenScopeHandle();
+
+@ThreadSafe
+public static final class ScopeHandle {
+  public <T extends @Nullable Object> Optional<StrandsFuture<T>> tryAsync(
+      Task<T, ? extends Throwable> task);
+  @CanIgnoreReturnValue
+  public boolean tryDispatch(Runnable slice);
+}
+```
+
+* **`tryCaptureOpenScopeHandle()`**: Returns `Optional.empty()` when called
+  out-of-Scope or inside a *Shutting Down* Scope; otherwise captures the
+  current *Open* Scope together with a reusable Logical Context Snapshot.
+* **`tryAsync(Task)`**: Spawns a `Cancel and Discard`, Uniformly Undelivered
+  Child Strand in the captured Scope and returns a unified
+  `Optional<StrandsFuture<T>>` (or `Optional.empty()` once the Scope enters
+  *Shutting Down*).
+* **`tryDispatch(Runnable)`**: Schedules a Raw Continuation Slice in the
+  captured Scope (returning `false` once *Shutting Down*; unhandled throws
+  escalate as `UNHANDLED_CONTINUATION_SLICE_FAILURE`).
+
+### 10.2 Execution-Tree Handle, Environment Lookup & Ambient Discovery
+
+Covers `[INTEROP-SPI-TOPLEVEL-1]`, `[INTEROP-SPI-PAIRED-1]`, and
+`[INTEROP-SPI-DISCOVERY-1]`:
+
+```java
+// On StrandsInterop:
+public static Optional<ExecutionTreeHandle> findCurrentExecutionTreeHandle();
+public static Optional<Environment> findCurrentEnvironment();
+public static Optional<ExecutionTreeHandle> ambientExecutionTree();
+public static Optional<ExecutionTreeHandle> ambientExecutionTree(
+    Environment environment);
+
+@ThreadSafe
+public static final class ExecutionTreeHandle {
+  public <T extends @Nullable Object> Optional<StrandsFuture<T>>
+      tryRunIndependentTopLevelScope(Task<T, ? extends Throwable> task);
+  @CanIgnoreReturnValue
+  public boolean tryExecuteOnTaskScheduler(Runnable turn);
+}
+```
+
+* **In-Scope Lookups (`findCurrentExecutionTreeHandle`,
+  `findCurrentEnvironment`)**: Pure O(1) read-only lookups accepting **any**
+  current Scope (including an inner *Shutting Down* Child Scope) and returning
+  `Optional.empty()` out-of-Scope. `findCurrentExecutionTreeHandle()` is
+  Snapshot-free; `findCurrentEnvironment()` returns the current Scope's
+  immutable `Environment` (enabling
+  `findCurrentEnvironment().orElseGet(Environment::defaultEnvironment)` for
+  nested overlays or attachment factories).
+* **Out-of-Scope Ambient Discovery (`ambientExecutionTree([Environment])`)**:
+  Throws `IllegalStateException` if called while `Strands.inScope() == true`
+  (and `NullPointerException` on `null` `environment`) before resolving
+  `[ENV-DEFAULT-2]`, then delegates to `protected
+  Environment.findAmbientExecutionTree()`, returning `Optional.empty()` when no
+  ambient Execution Tree is bound.
+* **`ExecutionTreeHandle` Submissions**:
+  * `tryRunIndependentTopLevelScope(Task)` opens a peer Independent Top-Level
+    Scope returning `Optional<StrandsFuture<T>>`, or `Optional.empty()` once the
+    Execution Tree is *Terminated*.
+  * `tryExecuteOnTaskScheduler(Runnable)` conditionally enqueues an unscoped
+    Permit-Sharing Callback Turn serialized on the tree's Single-Execution
+    Permit, returning `false` once *Terminated* (see `[INTEROP-SPI-PAIRED-1]`
+    and `architecture.md`).
+
+### 10.3 Tree-Owned Companion Attachments (`[INTEROP-SPI-ATTACH-1]`)
+
+```java
+// On StrandsInterop:
+@ThreadSafe
+public interface Attachment extends AutoCloseable {}
+
+@FunctionalInterface
+@ThreadSafe
+public interface AttachmentFactory {
+  @Nullable Attachment create(ExecutionTreeHandle treeHandle);
+}
+
+public static Environment withAttachmentFactory(
+    Environment base, AttachmentFactory factory);
+public static void registerDefaultAttachmentFactory(
+    String frameworkId, @Nullable AttachmentFactory factory);
+public static @Nullable Attachment currentAttachment();
+```
+
+* **Registration**: `withAttachmentFactory(base, factory)` attaches a reusable
+  per-tree factory to `base` (unconditionally shadowing the process-wide
+  default; stacking replaces any inner factory on `base`,
+  `Environment.configureOverlay()` forwards the configured factory
+  automatically, while custom cross-package delegating `Environment` subclasses
+  do not inherit `base`'s factory — apply `withAttachmentFactory` outermost or
+  use `Environment.configureOverlay()`).
+  `registerDefaultAttachmentFactory(frameworkId, factory)` registers a
+  process-wide default for newly started trees (passing `null` clears and
+  releases the claim; throwing `NullPointerException` on `null` `frameworkId`,
+  `IllegalArgumentException` on blank `frameworkId`, and
+  `IllegalStateException` when registering or clearing under a distinct
+  `frameworkId` while claimed).
+* **Lookup & Lifecycle**: `currentAttachment()` returns the current Execution
+  Tree's attachment (or `null` if none was created) from any current Scope,
+  throwing `IllegalStateException` outside any Scope so *"out-of-Scope"* stays
+  distinct from *"no attachment"*. Attachments are bound 1:1 to their Execution
+  Tree and closed once when the tree reaches *Terminated* (close failures
+  escalate as `COMPANION_ATTACHMENT_CLOSE_FAILURE`).

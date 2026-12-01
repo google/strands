@@ -11,8 +11,8 @@ design rationale and Kotlin Coroutines comparisons in
 [Specification Index](index.md):
 
 * Multi-Strand Composition (`composition.md`, `[COMP-*]`)
-* Environment, Logical Context & Observability (`environment.md`, `[ENV-*]`)
-* Cross-Runtime Interoperability SPI (`interop-spi.md`, `[INTEROP-SPI-*]`)
+* [Environment, Logical Context & Observability](environment.md) (`[ENV-*]`)
+* [Cross-Runtime Interoperability SPI](interop-spi.md) (`[INTEROP-SPI-*]`)
 * Streaming & Gatherers (`streams.md`, `[STREAM-*]`)
 * Testing (`testing.md`, `[TEST-RULE-*]`)
 
@@ -65,11 +65,11 @@ Strands builds on four JVM platform primitives (`[CORE-EXEC-1]`,
 
 | Strands Concept | Normative Definition |
 | :--- | :--- |
-| **Execution Tree** | An isolated concurrency domain governed by one **Single-Execution Permit** and one immutable **Environment** (`environment.md`), hosting a root **Top-Level Scope** (`[CORE-SCOPE-6]`; see `interop-spi.md` for SPI multi-root trees and permit-sharing callback turns). |
-| **Single-Execution Permit** & **Permit Holder** | The mutual-exclusion token of an Execution Tree. Every **Permit Holder** (**Managed Execution**, plus permit-sharing callback turns in `interop-spi.md`) must hold its tree's permit to execute instructions; reaching a **Suspension Point** yields the permit to another runnable Permit Holder. |
+| **Execution Tree** | An isolated concurrency domain governed by one **Single-Execution Permit** and one immutable **Environment** ([`environment.md`](environment.md)), hosting a root **Top-Level Scope** (`[CORE-SCOPE-6]`; see [`interop-spi.md`](interop-spi.md) for SPI multi-root trees and permit-sharing callback turns). |
+| **Single-Execution Permit** & **Permit Holder** | The mutual-exclusion token of an Execution Tree. Every **Permit Holder** (**Managed Execution**, plus permit-sharing callback turns in [`interop-spi.md`](interop-spi.md)) must hold its tree's permit to execute instructions; reaching a **Suspension Point** yields the permit to another runnable Permit Holder. |
 | **Managed Execution** | Code run by Strands on a **Virtual Thread** governed by an Execution Tree's **Single-Execution Permit**, **Scope** lifetime, and **Environment** (`[CORE-EXEC-6]`). |
-| **Outcome-Less Managed Execution** | **Managed Execution** running on a **Scope**-owned **Virtual Thread** without an associated **Strand** **Outcome** or **External Completion Handle** (such as deferred continuation slices in `interop-spi.md`), whose escaping exceptions escalate via `[CORE-FAIL-4]` #3 (**Unhandled Continuation Slice Failure**). |
-| **External Execution** | Asynchronous work running outside Strands's permit, Suspension Points, and **Logical Context** (`environment.md`); when bridged (`[CORE-STRAND-3]`), a **Strand** tracks its **Outcome** and forwards cancellation. |
+| **Outcome-Less Managed Execution** | **Managed Execution** running on a **Scope**-owned **Virtual Thread** without an associated **Strand** **Outcome** or **External Completion Handle** (such as deferred continuation slices in [`interop-spi.md`](interop-spi.md)), whose escaping exceptions escalate via `[CORE-FAIL-4]` #3 (**Unhandled Continuation Slice Failure**). |
+| **External Execution** | Asynchronous work running outside Strands's permit, Suspension Points, and **Logical Context** ([`environment.md`](environment.md)); when bridged (`[CORE-STRAND-3]`), a **Strand** tracks its **Outcome** and forwards cancellation. |
 | **Scope** | A structured concurrency unit that owns child Scopes, Strands, and Managed Execution so no owned child outlives it (`[CORE-SCOPE-2]`, `[CORE-SCOPE-4]`). |
 | **Top-Level Scope** & **Child Scope** | A **Top-Level Scope** (`[CORE-SCOPE-7]`) roots an independent Scope hierarchy on an Execution Tree. A **Child Scope** nests inside an ancestor Scope — either an explicit (lexical) Child Scope executing synchronously on the calling Virtual Thread (`[CORE-SCOPE-5]`) or an implicit Child Scope opened for a Managed Execution Strand on its Virtual Thread (`[CORE-STRAND-2]`). A **Descendant Scope** is any Child Scope nested directly or transitively inside an ancestor Scope. |
 | **External Completion Handle** | The thread-safe handle returned when starting a **Top-Level Scope** (`[CORE-SCOPE-7]`) or bridged child Strand (`[INTEROP-SPI-SCOPE-1]`), exposing completion, cooperative cancellation, and *Terminated* observation. |
@@ -80,7 +80,7 @@ Strands builds on four JVM platform primitives (`[CORE-EXEC-1]`,
 | **Core Early-Termination Failures** | The three concurrency-control failure categories synthesized by Strands **Early-Termination Initiation** (`[CORE-STRAND-1]`): **Cancellation Failure**, **Timeout Failure**, and **Scope Shutdown Failure** (applying uniformly to any Scope shutting down — Child or Top-Level) — explicitly excluding domain or I/O exceptions. These three categories and JVM **`InterruptedException`** (§1.1) must be **mutually distinct** (never conflated into a shared subtype hierarchy) so callers and observers can unambiguously distinguish waiter interruption, task failure, explicit cancellation, Strands deadlines, and Scope Shutdown; exact JVM exception bindings are specified in [`api-design.md`](../api-design.md). |
 | **Outcome Delivered** & **Scope-Exit Policy** | A Strand's Outcome becomes **Delivered** once received by a caller via **Outcome Access** (**Await**, **Deadline Await**, present **Observe**, present **Deadline Observe**, or consumed by companion-specification multi-Strand coordination). A Strand's monotonic **Scope-Exit Policy** (`[CORE-SCOPE-3]`: **`Unassigned`** default, **`Await and Report`**, or **`Cancel and Discard`**) governs automatic normal-exit actions while **Undelivered** and `[CORE-SCOPE-4]` Post-Barrier Outcome Disposition. |
 | **Deadline** & **Observation Window** | Non-negative durations relative to operation entry: a **Deadline** (`[CORE-STRAND-4]`, `[CORE-STRAND-6]`) bounds the wait before triggering an early-terminating timeout via **Deadline Observe** or **Deadline Await**; an **Observation Window** (`[CORE-STRAND-6]`) bounds a non-mutating **Observe** check. |
-| **Environment**, **Logical Context** & **Unhandled Exception Handler** | Per-tree configuration supplying ambient **Logical Context** propagation, **Lifecycle Observer**, optional **Unhandled Exception Handler**, and interop hooks (`environment.md`). |
+| **Environment**, **Logical Context** & **Unhandled Exception Handler** | Per-tree configuration supplying ambient **Logical Context** propagation, **Lifecycle Observer**, optional **Unhandled Exception Handler**, and interop hooks ([`environment.md`](environment.md)). |
 
 ### 1.3 Strand Actions (`Outcome Access`, `Early-Terminating Control Action` & `Scope-Exit Policy`)
 
@@ -129,7 +129,7 @@ companion specifications that compose these traits obey all of them):
   Strand, Execution Tree, or Environment state. Passing null for any required
   argument (such as a duration, task body, external handle, or policy) is
   likewise synchronously rejected before inspecting termination or mutating
-  state. *(Non-throwing shutdown refusals in `interop-spi.md`
+  state. *(Non-throwing shutdown refusals in [`interop-spi.md`](interop-spi.md)
   specify **Conditional Submission Refusal** explicitly.)*
 
 ---
@@ -197,9 +197,9 @@ An Execution Tree establishes five *happens-before* relationships:
      and reaches *Terminated*.
 3. **Execution Entry**: Actions on the initiating thread prior to starting
    **Managed Execution** or enqueuing a **Permit-Sharing Callback Turn**
-   (`interop-spi.md`) *happen-before* the first action of that execution.
-   *(External Execution start visibility is governed externally prior to
-   bridging.)*
+   ([`interop-spi.md`](interop-spi.md)) *happen-before* the first action of that
+   execution. *(External Execution start visibility is governed externally prior
+   to bridging.)*
 4. **Strand Termination**: All actions by Managed Execution prior to a Strand
    becoming **Terminal** (including cleanup), as well as creation actions prior
    to returning an **Immediate-Terminal** Strand, *happen-before* any caller
@@ -458,7 +458,7 @@ An explicit (lexical) **Child Scope** opened in an *Open* parent Scope belongs
 to its parent's **Execution Tree** and **Environment** and executes its body
 synchronously on the calling Virtual Thread — preserving thread identity,
 reentrant lock ownership, interrupted condition, and active **Logical Context**
-without re-capturing (`environment.md`) — until reaching
+without re-capturing ([`environment.md`](environment.md)) — until reaching
 *Terminated* (`[CORE-SCOPE-4]`):
 
 * **Non-Suspending Entry & Pre-Interruption**: Entering an explicit Child Scope
@@ -482,7 +482,7 @@ Every **Execution Tree** owns an isolated Single-Execution Permit
 in *Active* with its initial **Main Top-Level Scope** (`[CORE-SCOPE-7]`), and
 progresses monotonically in two states from *Active* to *Terminated* (additional
 **Independent Top-Level Scopes** and permit-sharing callback turns are specified
-in `interop-spi.md`):
+in [`interop-spi.md`](interop-spi.md)):
 
 1. **True Peer Top-Level Scopes (Shared vs. Isolated State)**: Every Top-Level
    Scope on an Execution Tree (the initial Main Top-Level Scope and any
@@ -491,7 +491,7 @@ in `interop-spi.md`):
    * *Tree-Shared State*: All Top-Level Scopes on the same tree share the tree's
      Single-Execution Permit (`[CORE-EXEC-1..3]`), immutable Environment,
      Lifecycle Observer, timing-sampling decision, and any Companion Attachment
-     (`environment.md`, `interop-spi.md`).
+     ([`environment.md`](environment.md), [`interop-spi.md`](interop-spi.md)).
    * *Scope-Isolated Lifecycle*: Each Top-Level Scope is isolated in Scope
      hierarchy, entry Logical Context, `[CORE-SCOPE-1]` visibility,
      `[CORE-SCOPE-3]` Scope-Exit Policy, and `[CORE-SCOPE-4]` close. Each handle
@@ -502,11 +502,11 @@ in `interop-spi.md`):
      owns its handle and cancellation tie-in).
 2. **Tree Termination**: An Execution Tree remains *Active* while one or more
    Top-Level Scopes on the tree have not yet reached *Terminated* (accepting any
-   additional Top-Level Scopes; see `interop-spi.md`). Once
+   additional Top-Level Scopes; see [`interop-spi.md`](interop-spi.md)). Once
    the last Top-Level Scope on the tree reaches *Terminated*, the Execution Tree
    transitions irreversibly to *Terminated* (refusing new Top-Level Scopes and
    closing any tree-owned Companion Attachment if present; see
-   `interop-spi.md`).
+   [`interop-spi.md`](interop-spi.md)).
 
 ### `[CORE-SCOPE-7]` Top-Level Scopes & External Completion Handles
 
@@ -518,7 +518,7 @@ Scopes**, each bound to an **External Completion Handle**:
     new Virtual Thread running the `[CORE-EXEC-6]` **Managed Execution Virtual
     Thread Envelope** — establishing an independent root Scope hierarchy
     (`[CORE-SCOPE-4]`) with its own initial Logical Context
-    (`environment.md`) — and returns an **External Completion
+    ([`environment.md`](environment.md)) — and returns an **External Completion
     Handle**.
   * *Normal & Failure Finalization (`[CORE-EXEC-6]` #5)*: After Scope Exit Join,
     Post-Barrier Outcome Disposition, and unconditional Logical Context
@@ -686,7 +686,7 @@ cause per `[CORE-STRAND-1]` and `[CORE-FAIL-1]`:
     `[CORE-SCOPE-2]`).
 * **External Boundary**: External Execution runs outside the Single-Execution
   Permit (`[CORE-EXEC-1]`) and receives no retroactive Logical Context
-  (`environment.md`).
+  ([`environment.md`](environment.md)).
 
 ### `[CORE-STRAND-4]` Awaiting (`Await` & `Deadline Await`)
 
