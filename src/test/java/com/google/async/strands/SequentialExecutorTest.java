@@ -22,6 +22,7 @@ import static org.junit.Assert.assertThrows;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -111,8 +112,8 @@ public class SequentialExecutorTest {
 
   @Test
   public void toString_containsDelegate() {
-    ForkJoinPool pool = ForkJoinPool.commonPool();
-    SequentialExecutor executor = new SequentialExecutor(pool);
-    assertThat(executor.toString()).contains(pool.toString());
+    Executor delegate = Runnable::run;
+    SequentialExecutor executor = new SequentialExecutor(delegate);
+    assertThat(executor.toString()).contains(delegate.toString());
   }
 }
