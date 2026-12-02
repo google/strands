@@ -260,3 +260,296 @@ five-stage envelope under the Execution Tree's Single-Execution Permit
    emitting final `[ENV-OBS-1]` milestones and establishing `[CORE-EXEC-3]` #2 /
    #4 *happens-before* visibility.
 
+---
+
+## 3. Structured Scope Hierarchy & Lifetime Containment (`[CORE-SCOPE-*]`)
+
+### `[CORE-SCOPE-1]` Current Scope Requirement & Visibility Boundaries
+
+Strands enforces Scope containment and downward-only Outcome visibility:
+
+1. **No Floating Concurrent Work (Recipe vs. Instantiation)**: Every direct
+   scope-bound instantiation — opening a Child Scope, creating a Strand, or
+   instantiating any other scope-bound facility defined in companion
+   specifications — requires a current *Open* Scope on the calling Virtual
+   Thread; calling outside a current *Open* Scope is rejected. Stateless,
+   reusable configuration recipes defined in companion specifications hold no
+   Scope at construction and bind to a current *Open* Scope only upon
+   instantiation (creating a live Scope-bound resource or starting evaluation).
+2. **Scope-Bounded Strand Operations**: Every Strand is permanently bound to its
+   **Owning Scope**:
+   * **Downward-Only Outcome Access**: **Outcome Access** is permitted **only**
+     when executing in the Strand's Owning Scope or a **Descendant Scope**
+     (*Open* or *Shutting Down*); Outcome Access from any other Scope or outside
+     a Scope is rejected.
+   * **Exact-Owning-Scope Operations**: **Explicit Scope-Exit Policy**
+     assignment (`[CORE-SCOPE-3]`) and any companion-specification
+     exact-Owning-Scope configuration require the current Scope to equal the
+     exact *Open* Owning Scope. (Implicit scope-exit opt-out to **`Cancel and
+     Discard`** per `[CORE-SCOPE-3]` follows the triggering operation's
+     visibility rules.)
+   * **Unscoped Operations**: Only **Cancel** (`[CORE-STRAND-5]`) and
+     **Lifecycle State Inspection** (`[CORE-STRAND-1]`) may be called from any
+     thread or Scope.
+
+### `[CORE-SCOPE-2]` Total Lifetime Containment & Bounded Retention
+
+A Scope never reaches *Terminated* or exits — normally or exceptionally — until
+**all** child Scopes, child Strands, and Managed Execution owned by that Scope
+have terminated (including teardown cleanup). No owned Managed Execution or
+child Scope outlives its Scope (bridged **External Execution** receives
+non-joining upstream cancellation per `[CORE-STRAND-3]`).
+
+* **Bounded Runtime Retention**: Runtime tracking structures must not retain
+  strong references to **Terminal** Strands whose Outcome was **Delivered**,
+  **Terminal** `Cancel and Discard` Strands with no suppressed unwinding cleanup
+  failures on a specialized stop cause (`[CORE-FAIL-4]`), or completed Top-Level
+  Scopes beyond what is required to satisfy active Scope and Outcome
+  invariants.
+
+### `[CORE-SCOPE-3]` Scope-Exit Policy (Normal-Exit Actions & Outcome Disposition)
+
+Every Strand has a mutable **Scope-Exit Policy** — distinct from its lifecycle
+state (`[CORE-STRAND-1]`) — governing both (a) the automatic action its Owning
+Scope executes for it on a **normal** Scope exit while **Undelivered** (on an
+**exceptional** Scope exit, **Scope Shutdown** interrupts all remaining
+Non-Terminal Strands regardless of policy), and (b) whether its **Undelivered**
+primary Outcome is reported or discarded at `[CORE-SCOPE-4]` Post-Barrier
+Outcome Disposition across **both** normal and exceptional exits:
+
+* **Policy Values & Defaults**:
+  1. **`Unassigned`** *(Default)*: Default for general Managed Execution,
+     bridged External Execution, and pure-coordination Strands. Defines no
+     automatic normal-exit action; if still **Undelivered**, escalates as
+     **Undelivered Strand Outcome** on normal Scope exit and reports failures on
+     exceptional Scope exit (`[CORE-SCOPE-4]`).
+  2. **`Await and Report`**: Default for background tasks launched for automatic
+     Scope awaiting. On normal Scope exit, the Owning Scope performs fail-fast
+     **Propagating Await** on the Strand; on exceptional Scope exit, **Scope
+     Shutdown** interrupts it if Non-Terminal and attaches any reportable
+     failure as suppressed (`[CORE-SCOPE-4]`).
+  3. **`Cancel and Discard`**: On normal Scope exit (after `Await and Report`
+     completes), the Owning Scope performs **Cancel** (`[CORE-STRAND-5]`) on the
+     Strand; at `[CORE-SCOPE-4]` Post-Barrier Outcome Disposition (both normal
+     and exceptional exits), its primary Outcome is discarded while preserving
+     any suppressed unwinding cleanup failures on a specialized stop cause
+     (`[CORE-FAIL-4]`).
+* **Monotonic Policy Assignment & Transitions**:
+  * **Explicit Assignment (`[CORE-SCOPE-1]`)**: Within the exact *Open* Owning
+    Scope, callers may explicitly assign **`Await and Report`** or **`Cancel and
+    Discard`** on an owned Strand along a strictly monotonic lattice:
+    `Unassigned → Await and Report → Cancel and Discard`, or `Unassigned →
+    Cancel and Discard` (never returning to `Unassigned` and never flipping back
+    from `Cancel and Discard` to `Await and Report`). Repeating the current
+    policy is idempotent; assignment returns normally without synchronously
+    evaluating Outcome (even if the Strand is already **Terminal**; if already
+    **Delivered**, the policy has no effect on exit). Explicit assignment from a
+    foreign or Descendant Scope, once the Owning Scope is no longer *Open*, or
+    attempting to assign **`Await and Report`** after **`Cancel and Discard`**
+    is rejected.
+  * **Implicit Scope-Exit Opt-Out**: Every *Cancelled* and *Timed Out*
+    **Early-Termination Initiation** (`[CORE-STRAND-1]` — including **Cancel**,
+    expiring **Deadline Observe**, expiring **Deadline Await**, and
+    companion-specification deadlines) unconditionally transitions the target
+    Strand's policy to **`Cancel and Discard`** atomically before or with
+    initiation (taking effect if applied before `[CORE-SCOPE-4]` Part 2
+    Disposition reads the Strand's policy; harmless no-op once the Owning Scope
+    is *Terminated*).
+* **Non-Eager Execution**: Under all policies, a Strand failing while the
+  primary body runs does **not** interrupt or abort its Owning Scope early;
+  automatic exit actions and Post-Barrier Outcome Disposition run strictly at
+  `[CORE-SCOPE-4]`.
+
+### `[CORE-SCOPE-4]` Deterministic Scope Close (Exit Barrier & Outcome Disposition)
+
+Every Scope progresses monotonically from *Open* (accepting new work) through
+*Shutting Down* (rejecting new work while interrupting and draining children) to
+*Terminated* *(except a Top-Level Scope short-circuited before entering *Open*
+due to `[CORE-EXEC-6]` #1 pre-cancellation/pre-interruption or #2 Logical
+Context install failure, which transitions directly to *Terminated* per
+`[CORE-SCOPE-7]`)*.
+Once a Scope's primary body finishes (including its cleanup blocks), Scope close
+executes in two parts — propagating the **first exception thrown** in execution
+order:
+
+#### Part 1 — Policy Actions & Exit Barrier
+
+1. **Normal-Exit Policy Actions** (normal body return only, while *Open*): If
+   the primary body exited with an unhandled exception, this stage is skipped
+   and that exception is the Scope's exit failure. Otherwise, the Scope remains
+   *Open* and executes automatic actions for its **Undelivered** owned Strands:
+   * **`Await and Report`**: Awaits every **Undelivered** owned Strand with this
+     policy until **Terminal** — including any newly assigned while others run —
+     marking each awaited Strand's Outcome **Delivered** as it is received and
+     **failing fast** on any **Failed** Outcome (breaking ties among Strands
+     already **Terminal** in a **Failed** Outcome upon entry in order of
+     assignment to `Await and Report` and in completion order otherwise;
+     discarding **Succeeded** values; skipping any Strand whose Outcome becomes
+     **Delivered** or whose policy transitions to `Cancel and Discard`
+     mid-wait). The first **Failed** Outcome
+     aborts this stage immediately (wrapped per `[CORE-FAIL-1]` #1) and proceeds
+     to **Scope Shutdown** as an exceptional Scope exit. Interruption of the
+     Scope's thread during this wait discards the primary body's return value,
+     aborts this stage, restores the interrupted condition, and propagates
+     wrapped per `[CORE-FAIL-1]` #1 as an exceptional Scope exit.
+   * **`Cancel and Discard`**: Once **`Await and Report`** completes without
+     aborting (every **Undelivered** `Await and Report` Strand has reached
+     *Succeeded*, become **Delivered**, or transitioned to `Cancel and
+     Discard`), invokes **Cancel** (`[CORE-STRAND-5]`) on every **Undelivered**
+     owned Strand with this policy.
+   * **`Unassigned`**: Performs no automatic action; these Strands remain
+     **Undelivered** entering the Exit Barrier.
+2. **Scope Shutdown** (all exits; atomic *Open* → *Shutting Down*):
+   Transitions the Scope atomically from *Open* to *Shutting Down*, rejecting
+   new Child Scopes, Strands, Managed Execution, and explicit **Scope-Exit
+   Policy** assignments (`[CORE-SCOPE-3]`). Then invokes `[CORE-STRAND-1]`
+   **Early-Termination Initiation** (*Scope Shutdown*) on every remaining
+   **Non-Terminal** owned Strand (and cooperatively interrupts any remaining
+   **Outcome-Less Managed Execution**), regardless of delivery status or policy.
+3. **Uninterruptible Exit Join** (all exits; Exit Barrier):
+   Waits until all owned **Managed Execution** has terminated, every owned
+   Strand has reached **Terminal**, and any internal runtime resources are
+   reclaimed (`[CORE-SCOPE-2]`); if interrupted during this join, defers the
+   interrupt until the join completes and restores its interrupted condition
+   before exiting. (Child Scopes — explicit and implicit — enter *Terminated*
+   upon completing Part 2 below; Top-Level Scopes enter *Terminated* at stage 5
+   of `[CORE-EXEC-6]` after Logical Context restoration.)
+
+#### Part 2 — Post-Barrier Outcome Disposition *(All Owned Strands Terminal)*
+
+Once the Exit Barrier completes, any owned Strand whose Outcome was
+**Delivered** requires no further action. For each remaining **Undelivered**
+owned Strand, Scope close reads its final **Scope-Exit Policy** once and applies
+`[CORE-FAIL-4]` **Reportable Failure(s)** — attaching reportable failures onto
+an exiting failure when one exists, and escalating hidden failures to
+`[ENV-ERR-1]` otherwise:
+
+* **Exceptional Scope Exit (Suppressed Attachment)**: Whether the failure came
+  from the primary body or aborted **Normal-Exit Policy Actions**, attach onto
+  the exiting failure per `[CORE-FAIL-4]` #1 (without invoking `[ENV-ERR-1]`)
+  the **Reportable Failure(s)** of every remaining **Undelivered** owned Strand
+  (for **`Cancel and Discard`**, primary Outcomes are discarded and only
+  suppressed unwinding/cancellation cleanup failures on a specialized stop cause
+  are reportable).
+* **Normal Scope Exit (Hidden-Error Escalation)**: Preserve the normal return
+  value, and:
+  * **Undelivered Strand Outcome**: If one or more **Undelivered** `Unassigned`
+    Strands remain, escalate **one aggregated** undelivered-strand-outcome
+    exception (**Undelivered Strand Outcome**) per Scope exit to `[ENV-ERR-1]`
+    (`[CORE-FAIL-4]` #3), attaching via `[CORE-FAIL-4]` #1 the **Reportable
+    Failure(s)** of those Strands.
+  * **Undelivered Cancellation Cleanup Failure**: For each remaining
+    **Undelivered** `Cancel and Discard` Strand, its primary Outcome is
+    discarded; escalate each **Reportable Failure** (any non-interruption
+    unwinding or cancellation cleanup failure suppressed on its stop cause)
+    directly to `[ENV-ERR-1]` (`[CORE-FAIL-4]` #3).
+
+### `[CORE-SCOPE-5]` Child Scopes (Inline Nesting & Failure Isolation)
+
+An explicit (lexical) **Child Scope** opened in an *Open* parent Scope belongs
+to its parent's **Execution Tree** and **Environment** and executes its body
+synchronously on the calling Virtual Thread — preserving thread identity,
+reentrant lock ownership, interrupted condition, and active **Logical Context**
+without re-capturing (`environment.md`) — until reaching
+*Terminated* (`[CORE-SCOPE-4]`):
+
+* **Non-Suspending Entry & Pre-Interruption**: Entering an explicit Child Scope
+  is **not** a **Suspension Point** (`[CORE-EXEC-2]`); suspension occurs only at
+  internal Suspension Points, **Normal-Exit Policy Actions**, or **Exit Join**
+  (`[CORE-SCOPE-4]`). A pre-interrupted caller enters with its interrupted
+  condition preserved, and parent **Scope Shutdown** (`[CORE-SCOPE-4]`)
+  interrupts the calling Virtual Thread directly.
+* **Failure Propagation**: Escaping exceptions propagate to the caller as-is
+  (`[CORE-FAIL-1]` #3).
+* **Teardown Isolation**: Child Scope teardown interrupts and joins only its own
+  owned children — never ancestor Scopes, Strands owned by ancestor Scopes, or
+  the calling Virtual Thread (aside from **Early-Terminating Control Actions**
+  invoked by the body or cancellation forwarded by an aggregating
+  pure-coordination Strand per `[CORE-STRAND-1]`).
+
+### `[CORE-SCOPE-6]` Execution Tree Lifecycle
+
+Every **Execution Tree** owns an isolated Single-Execution Permit
+(`[CORE-EXEC-4]`), resolves its **Environment** per `[ENV-DEFAULT-1]`, starts
+in *Active* with its initial **Main Top-Level Scope** (`[CORE-SCOPE-7]`), and
+progresses monotonically in two states from *Active* to *Terminated* (additional
+**Independent Top-Level Scopes** and permit-sharing callback turns are specified
+in `interop-spi.md`):
+
+1. **True Peer Top-Level Scopes (Shared vs. Isolated State)**: Every Top-Level
+   Scope on an Execution Tree (the initial Main Top-Level Scope and any
+   Independent Top-Level Scopes) is an independent peer with its own **External
+   Completion Handle** (`[CORE-SCOPE-7]`):
+   * *Tree-Shared State*: All Top-Level Scopes on the same tree share the tree's
+     Single-Execution Permit (`[CORE-EXEC-1..3]`), immutable Environment,
+     Lifecycle Observer, timing-sampling decision, and any Companion Attachment
+     (`environment.md`, `interop-spi.md`).
+   * *Scope-Isolated Lifecycle*: Each Top-Level Scope is isolated in Scope
+     hierarchy, entry Logical Context, `[CORE-SCOPE-1]` visibility,
+     `[CORE-SCOPE-3]` Scope-Exit Policy, and `[CORE-SCOPE-4]` close. Each handle
+     resolves as soon as its own Top-Level Scope reaches *Terminated*, and
+     cancelling or joining a handle (including Main's) affects and awaits
+     **only** that Top-Level Scope — no Top-Level Scope awaits, fails, or
+     cancels another (whichever caller or framework launches a Top-Level Scope
+     owns its handle and cancellation tie-in).
+2. **Tree Termination**: An Execution Tree remains *Active* while one or more
+   Top-Level Scopes on the tree have not yet reached *Terminated* (accepting any
+   additional Top-Level Scopes; see `interop-spi.md`). Once
+   the last Top-Level Scope on the tree reaches *Terminated*, the Execution Tree
+   transitions irreversibly to *Terminated* (refusing new Top-Level Scopes and
+   closing any tree-owned Companion Attachment if present; see
+   `interop-spi.md`).
+
+### `[CORE-SCOPE-7]` Top-Level Scopes & External Completion Handles
+
+An *Active* Execution Tree (`[CORE-SCOPE-6]`) hosts one or more peer **Top-Level
+Scopes**, each bound to an **External Completion Handle**:
+
+* **Launch & Finalization**:
+  * *Launch*: Starting a Top-Level Scope on an *Active* Execution Tree spawns a
+    new Virtual Thread running the `[CORE-EXEC-6]` **Managed Execution Virtual
+    Thread Envelope** — establishing an independent root Scope hierarchy
+    (`[CORE-SCOPE-4]`) with its own initial Logical Context
+    (`environment.md`) — and returns an **External Completion
+    Handle**.
+  * *Normal & Failure Finalization (`[CORE-EXEC-6]` #5)*: After Scope Exit Join,
+    Post-Barrier Outcome Disposition, and unconditional Logical Context
+    restoration, the Top-Level Scope enters *Terminated* and its handle resolves
+    immediately — delivering its return value, or bridging any unwrapped
+    escaping failure (`[CORE-FAIL-1]`) into the handle's failure delivery
+    mechanism — unless already resolved by direct non-joining cancellation.
+  * *Pre-Start Cancellation & Pre-Interruption (`[CORE-EXEC-6]` #1)*: If
+    cancelled or pre-interrupted before its Virtual Thread's first permit turn,
+    stage 1 skips Logical Context install and the body, releases any
+    per-execution captured Logical Context (`[ENV-CTX-1]` #2), and transitions
+    directly to *Terminated* — failing its handle with a synthesized **Scope
+    Shutdown Failure** if pre-interrupted without direct handle cancellation.
+  * *Logical Context Install Failure (`[CORE-EXEC-6]` #2)*: If Logical Context
+    install throws, the Top-Level Scope skips *Open* and transitions directly to
+    *Terminated* — failing its handle with the unwrapped install failure, or
+    escalating per `[CORE-FAIL-4]` #3 if already resolved by direct external
+    cancellation.
+  * *Internal Failure vs. External Cancellation*: An unhandled **Cancellation
+    Failure** escaping a Top-Level Scope fails its handle with that cause; the
+    handle reports external cancellation **only** when cancellation is requested
+    directly on that handle.
+* **External Completion Handle Operations**:
+
+| Operation | Argument Validation | Cancels | Completion & Ordering Contract |
+| :--- | :--- | :---: | :--- |
+| **Non-Joining Cancellation** | — | Yes (unconditional) | Resolves the handle immediately (permanently winning over later *Terminated* resolution; `[CORE-EXEC-3]` #2 boundary case) and cooperatively interrupts the Top-Level Scope regardless of caller hint. |
+| **Termination Join** *(unbounded / bounded `>= 0`)* | Rejects null or `< 0` before inspecting termination | — | Returns immediately without suspending or checking caller interruption when already *Terminated* or on a `0`-duration non-mutating check; otherwise waits interruptibly until *Terminated* without cancelling, establishing `[CORE-EXEC-3]` #2 *happens-before* (returns a completion indicator on bounded waits for idempotent retry; clears the caller's interrupted condition on waiter interrupt). |
+| **Termination Listener** | Rejects null listener or target (§1.4) | — | Runs **once** after *Terminated* (immediately if already *Terminated*), establishing `[CORE-EXEC-3]` #2 *happens-before* across all paths (normal, failure, direct cancellation unwinding, Stage 1 pre-cancel, Stage 2 install failure) — contrasting with ordinary handle completion listeners, which fire immediately on direct handle cancellation before unwinding finishes while firing at *Terminated* on normal or failure completion. |
+| **Joining Cancellation** *(unbounded / bounded `>= 0`)* | Rejects null or `< 0` before cancelling (§1.4) | Yes (unconditional) | Performs **Non-Joining Cancellation** followed by an unbounded or bounded **Termination Join** on that handle's own backed execution (clears the caller's interrupted condition and raises interruption if interrupted while waiting, while cancellation remains in effect). |
+
+* **Unwinding Cleanup & Listener Isolation**:
+  * *Post-Cancel Unwinding*: Once a Top-Level Scope handle has been resolved by
+    direct external cancellation, any `InterruptedException` while unwinding is
+    absorbed (`[CORE-FAIL-4]` #2), whereas any unexpected non-interruption
+    unwinding or Logical Context install, restoration, or discard/release
+    failure (including non-interruption suppressed failures) escalates to
+    `[ENV-ERR-1]` as **Undelivered Cancellation Cleanup Failure**
+    (`[CORE-FAIL-4]` #3).
+  * *Listener Exception Isolation*: Listener-dispatch exceptions are isolated so
+    remaining registered termination listeners still run.
+

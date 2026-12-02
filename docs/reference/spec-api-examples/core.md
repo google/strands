@@ -65,3 +65,194 @@ StrandsFuture<Integer> outer = Strands.concurrent(() -> {
 Integer total = outer.get();
 ```
 
+---
+
+## 2. Scopes, Visibility & Scope-Exit Policies (`[CORE-SCOPE-*]`)
+
+### `[CORE-SCOPE-1]` Current Scope, Downward Visibility & Exact-Owning-Scope Policy
+
+```java
+// 1. Out-of-Scope instantiation is synchronously rejected:
+assertThrows(IllegalStateException.class, () -> Strands.async(() -> 1));
+
+// 2. Downward Outcome Access is allowed; upward and sibling access are rejected:
+Strands.concurrent(() -> {
+  Strand<String> parentStrand = Strands.async(() -> "from-parent");
+  AtomicReference<Strand<String>> childRef = new AtomicReference<>();
+
+  String seenInChild = Strands.scope(() -> {
+    // OK: Child Scope can read an ancestor's Strand.
+    Strand<String> inner = Strands.async(() -> "inner");
+    childRef.set(inner);
+    inner.await();
+    return parentStrand.await();
+  });
+
+  // Upward access (reading a Child Scope's Strand from its parent) is rejected:
+  assertThrows(IllegalStateException.class, () -> childRef.get().observeResultNow());
+
+  // Exact-Owning-Scope Policy assignment is rejected from a Child Scope:
+  Strand<String> outerStrand = Strands.async(() -> "outer");
+  Strands.scope(() -> {
+    assertThrows(IllegalStateException.class, outerStrand::onScopeExitAwaitAndReport);
+    return null;
+  });
+  outerStrand.await();
+  return seenInChild;
+}).get();
+```
+
+### `[CORE-SCOPE-3..4]` The Three Scope-Exit Policies (`Unassigned`, `Await and Report`, `Cancel and Discard`)
+
+```java
+// 1. Unassigned (default on Strands.async): forgetting to deliver escalates
+//    ONE aggregated UndeliveredStrandOutcomeException on normal Scope exit ([ENV-ERR-1]):
+Strands.scope(() -> {
+  Strands.async(() -> "forgot to await"); // Undelivered Unassigned.
+  return "normal-return"; // Return value preserved; UEH receives UNDELIVERED_STRAND_OUTCOME.
+});
+
+// 2. Await and Report (Strands.launch or .onScopeExitAwaitAndReport()):
+//    Non-eager during body; fail-fast await on normal exit.
+Strands.scope(() -> {
+  Strands.launch(() -> {
+    throw new IOException("background failure");
+  });
+  Strand<String> slowWork = Strands.async(this::fetchSlowReport)
+      .onScopeExitAwaitAndReport();
+
+  // Body runs normally even if the launched Strand already failed (non-eager).
+  return "done";
+  // On normal Scope exit: Normal-Exit Policy Actions fail fast on the failed
+  // launched Strand (throws FailedTaskException(IOException)), immediately
+  // aborting to Scope Shutdown which interrupts and joins slowWork.
+});
+
+// 3. Cancel and Discard (.onScopeExitCancelAndDiscard() or .cancel()):
+//    Primary Outcome is discarded symmetrically on BOTH normal & exceptional exit,
+//    while unexpected finally-block cleanup failures STILL surface.
+Strands.scope(() -> {
+  Strands.async(() -> {
+    try {
+      return warmCache();
+    } finally {
+      // If this throws IllegalStateException while unwinding, it is NOT discarded:
+      // - Normal Scope exit -> escalated via [ENV-ERR-1] UNDELIVERED_CANCELLATION_CLEANUP_FAILURE.
+      // - Exceptional Scope exit -> attached via addSuppressed onto exiting failure.
+    }
+  }).onScopeExitCancelAndDiscard();
+
+  // Assume the cache-warming Strand is still running when the Scope returns:
+  return "response";
+});
+
+// 4. Monotonic Scope-Exit Policy lattice (Unassigned -> Await and Report ->
+//    Cancel and Discard): repeating the same policy is idempotent, while
+//    promoting Cancel and Discard back to Await and Report is rejected with ISE:
+Strands.scope(() -> {
+  Strand<String> s = Strands.async(() -> "x")
+      .onScopeExitAwaitAndReport()
+      .onScopeExitAwaitAndReport() // Idempotent
+      .onScopeExitCancelAndDiscard();
+  assertThrows(IllegalStateException.class, s::onScopeExitAwaitAndReport);
+  return null;
+});
+```
+
+### `[CORE-SCOPE-4]` Exceptional Scope Exit, Scope Shutdown & `Cancel and Discard` Symmetry
+
+```java
+// 1. Exceptional Scope exit attaches Undelivered Unassigned/Await-and-Report
+//    failures as suppressed, while discarding primary outcomes of Cancel and
+//    Discard Strands symmetrically on BOTH normal and exceptional exit:
+try {
+  Strands.scope(() -> {
+    Strand<String> unassignedFail = Strands.async(() -> {
+      throw new IOException("child-io-error");
+    });
+    Strand<String> discardedFail = Strands.<String>async(() -> {
+      throw new IllegalArgumentException("discarded-speculative-error");
+    }).onScopeExitCancelAndDiscard();
+    Strand<String> inFlight = Strands.async(this::fetchSlowReport);
+
+    // Assume unassignedFail and discardedFail have already failed while inFlight
+    // is still running when the primary body throws:
+    throw new IllegalStateException("body-failed");
+    // Scope Shutdown transitions the closing Scope to Shutting Down (rejecting
+    // further instantiation on it) and transitions inFlight ->
+    // State.SCOPE_SHUTDOWN (cause: ScopeShutdownException).
+  });
+} catch (IllegalStateException primary) {
+  // primary.getSuppressed() contains IOException("child-io-error"),
+  // NOT IllegalArgumentException("discarded-speculative-error").
+}
+```
+
+### `[CORE-SCOPE-5]` Inline Child Scopes: Thread/Lock Identity, Typed Checked `X` & Teardown Isolation
+
+```java
+ReentrantLock lock = new ReentrantLock();
+Strands.concurrent(() -> {
+  Thread outerThread = Thread.currentThread();
+  Strand<String> outerWork = Strands.async(this::fetchOuterWork);
+  lock.lock();
+  try {
+    // Escaping checked exception X propagates unwrapped directly out of Strands.scope:
+    assertThrows(IOException.class, () -> Strands.scope(() -> {
+      // Same Virtual Thread, same ReentrantLock ownership, same Logical Context.
+      assert outerThread == Thread.currentThread();
+      assert lock.isHeldByCurrentThread();
+      // Downward visibility lets the Child Scope observe and await ancestor 'outerWork':
+      assert outerWork.observeResultNow().isEmpty();
+      Strands.async(outerWork::await); // Child waiter is cancelled by Child Scope Shutdown
+      throw new IOException("child-checked-error");
+    }));
+  } finally {
+    lock.unlock();
+  }
+  // Teardown Isolation: Child Scope Shutdown cancelled the inner waiter, NOT 'outerWork':
+  return outerWork.await();
+}).get();
+```
+
+### `[CORE-SCOPE-6..7]` `StrandsFuture<T>`: Cancellation, Termination Joins, Listeners & Escaped `CancellationException`
+
+```java
+AtomicBoolean cleanupDone = new AtomicBoolean(false);
+
+StrandsFuture<String> handle = Strands.concurrent(() -> {
+  try {
+    return doLongRunningWork();
+  } finally {
+    cleanupDone.set(true);
+  }
+});
+
+// Assume the Top-Level Scope is currently running inside its try-block:
+
+// Non-blocking termination listener: unlike ListenableFuture.addListener (which
+// fires immediately on cancel()), addTerminationListener fires once finally
+// finishes and the Scope reaches Terminated ([CORE-EXEC-3] #2):
+handle.addTerminationListener(() -> {
+  assert cleanupDone.get();
+}, directExecutor());
+
+// Bounded joining cancellation (unconditionally interrupts; idempotent in a retry loop):
+boolean finished = handle.cancelAndAwaitTermination(Duration.ofSeconds(2));
+if (!finished) {
+  handle.awaitTermination(); // Wait unboundedly for Terminated
+}
+assert cleanupDone.get(); // Guaranteed true via [CORE-EXEC-3] #2 happens-before.
+assert handle.isCancelled();
+
+// Escaped internal CancellationException FAILS the handle rather than cancelling it:
+StrandsFuture<String> internalCancel = Strands.concurrent(() -> {
+  throw new CancellationException("internal-failure");
+});
+ExecutionException ee = assertThrows(ExecutionException.class, internalCancel::get);
+assert internalCancel.isDone() && !internalCancel.isCancelled();
+assert ee.getCause() instanceof CancellationException;
+// Note ([CORE-SCOPE-6]): cancelling Main's StrandsFuture cancels ONLY Main; any
+// peer Independent Top-Level Scope on the same tree continues uncancelled until done.
+```
+

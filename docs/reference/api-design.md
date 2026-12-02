@@ -126,3 +126,175 @@ Ordered from everyday application APIs to specialized hooks and interop SPI:
 | **§9. Environment & Hooks** | `Environment`, `EnvironmentOverlayConfig`, `EnvironmentProvider`, `ContextPropagationOperator`, `EventListener`, `TimingMode` | `spec/environment.md` |
 | **§10. Cross-Runtime Interop SPI** | `StrandsInterop` (`ScopeHandle`, `ExecutionTreeHandle`, `Attachment`, `AttachmentFactory`) | `spec/interop-spi.md` |
 
+---
+
+## 2. Execution Trees & Structured Scopes
+
+### 2.1 Execution Trees & `StrandsFuture<T>`: `Strands.concurrent`
+
+`Strands.concurrent(...)` starts a new Execution Tree on its own Virtual Thread
+and immediately returns a `StrandsFuture<T>` (`[CORE-EXEC-4]`, `[CORE-SCOPE-7]`,
+`[CORE-SCOPE-6]`):
+
+```java
+public final class Strands {
+  public static <T extends @Nullable Object> StrandsFuture<T> concurrent(
+      Task<T, ? extends Throwable> task);
+  public static <T extends @Nullable Object> StrandsFuture<T> concurrent(
+      @Nullable Environment environment, Task<T, ? extends Throwable> task);
+  public static boolean inScope();
+  public static <T extends @Nullable Object, X extends Throwable> T scope(
+      Task<T, X> task) throws X;
+}
+
+public interface StrandsFuture<T extends @Nullable Object>
+    extends ListenableFuture<T> {
+  void awaitTermination() throws InterruptedException;
+  boolean awaitTermination(Duration timeout) throws InterruptedException;
+  void cancelAndAwaitTermination() throws InterruptedException;
+  boolean cancelAndAwaitTermination(Duration timeout) throws InterruptedException;
+  void addTerminationListener(Runnable listener, Executor executor);
+}
+```
+
+* **Unified Handle Across Core & SPI**: `StrandsFuture<T>` is the single
+  external completion handle returned by `Strands.concurrent(...)`,
+  `ExecutionTreeHandle.tryRunIndependentTopLevelScope(...)`, and
+  `ScopeHandle.tryAsync(...)`. Using `ExecutorService`-style
+  `awaitTermination([Duration])` avoids ambiguity with
+  `CompletableFuture<T>.join()`'s value-returning signature.
+* **`Strands.concurrent` `environment` Argument (`[ENV-DEFAULT-1]`)**:
+  * Non-null `environment`: used directly for the new tree (never triggering
+    Default Environment resolution).
+  * `null` (or the 1-arg `Strands.concurrent(task)` overload) while
+    `Strands.inScope() == true`: inherits the enclosing scope's `Environment`
+    while starting an independent Execution Tree.
+  * `null` while `Strands.inScope() == false`: resolves the JVM-wide default
+    `Environment` (`[ENV-DEFAULT-2]`).
+* **`StrandsFuture<T>` `ListenableFuture` Result & Cancellation Contract
+  (`[CORE-SCOPE-7]`, `[CORE-FAIL-1]` #2)**:
+  * Resolves with `@Nullable T` on success or with the unwrapped failure cause
+    (outer `FailedTaskException` / `ExecutionException` wrappers stripped).
+  * **Internal `CancellationException` vs. External `Future.cancel`**: An
+    uncaught `CancellationException` escaping `task.run()` completes the
+    `StrandsFuture<T>` exceptionally (`isDone() == true`,
+    `isCancelled() == false`, `get()` throws
+    `ExecutionException(CancellationException)`). `isCancelled() == true` holds
+    **only** when `cancel(...)` or `cancelAndAwaitTermination(...)` was called
+    directly on the `StrandsFuture<T>`.
+* **Non-Joining `cancel(boolean)` vs. `awaitTermination` /
+  `cancelAndAwaitTermination` / `addTerminationListener`**:
+  * `cancel(boolean)` exists for standard non-blocking `Future` callers: it
+    marks the handle cancelled immediately while **unconditionally
+    interrupting** the backed execution (ignoring `mayInterruptIfRunning`, and
+    on a root handle leaving peer Independent Top-Level Scopes uncancelled per
+    `[CORE-SCOPE-6]`), without waiting for cleanup to finish.
+  * `awaitTermination([Duration])` waits interruptibly for *Terminated* without
+    cancelling, and `cancelAndAwaitTermination([Duration])` combines
+    cancellation with a termination join so callers that need post-unwinding
+    *happens-before* visibility (`[CORE-EXEC-3]` #2) do not have to poll. The
+    `Duration` overloads reject `null` (`NullPointerException`) and negative
+    durations (`IllegalArgumentException`); following standard Java convention,
+    all four methods clear the caller's interrupted status when throwing
+    `InterruptedException` (leaving cancellation in effect) and are safe to
+    retry in a loop.
+  * `addTerminationListener(Runnable, Executor)` is the non-blocking
+    counterpart for reactive/adapter bridges: on normal or failure completion it
+    fires at the same *Terminated* milestone as `ListenableFuture.addListener`,
+    whereas on direct `cancel(...)` it waits until unwinding finishes and the
+    backed execution reaches *Terminated* (or **Terminal** for
+    `ScopeHandle.tryAsync`) rather than firing immediately on cancel. (Cleanup
+    failure escalation after external cancel follows `[CORE-SCOPE-7]` and
+    `[CORE-FAIL-4]` #3.)
+
+### 2.2 Current Scope Affinity & Recipe vs. Instantiation: `Strands.inScope`
+
+`Strands.inScope()` returns `true` if and only if the calling thread is
+executing inside any current Strands Scope (*Open* or *Shutting Down*,
+`[CORE-SCOPE-1]`). Calling any direct scope-bound instantiation when
+`Strands.inScope() == false` — or when the current Scope is already *Shutting
+Down* (`[CORE-SCOPE-4]`) — throws `IllegalStateException`:
+
+* `Strands.scope(Task)`
+* `Strands.async(Task)`, `Strands.launch(VoidTask)`, `Strands.toStrand(Future)`,
+  `Strands.shield(Strand)`
+* `StrandCompositions.allSuccessful(...)`, `firstSuccessful(...)`,
+  `allCompleted(...)`
+* `StrandStreams.fromEmitter(EmitterTask)`,
+  `EmitterStreamConfig.fromEmitter(...)`, `StrandStreams.inCompletionOrder(...)`
+* Evaluating a `Stream` pipeline containing a `StrandGatherers` `Gatherer`
+* `StrandsInterop.currentAttachment()` (accepts any current Scope, including an
+  inner *Shutting Down* Child Scope, and throws `IllegalStateException` when
+  `Strands.inScope() == false`, keeping *"out of Scope"* distinct from *"in
+  Scope with no registered Attachment"*)
+
+By contrast, `StrandsInterop`'s lifecycle-conditional capture and lookup
+methods (`tryCaptureOpenScopeHandle()`, `findCurrentExecutionTreeHandle()`, and
+`findCurrentEnvironment()`) return `Optional.empty()` rather than throwing when
+outside their required Scope state. Conversely,
+`StrandsInterop.ambientExecutionTree()` and
+`StrandsInterop.ambientExecutionTree(Environment)` are strictly out-of-Scope and
+throw `IllegalStateException` when `Strands.inScope() == true` before consulting
+the `Environment` or resolving `[ENV-DEFAULT-2]` (`[INTEROP-SPI-DISCOVERY-1]`).
+Stateless reusable recipes
+(`StrandStreams.configureEmittedStream()`, `StrandGatherers.configureGatherer()`,
+`Environment.configureOverlay()`, `StrandsRule.configureRule()`, and constructed
+`Gatherer` instances) hold no Scope at construction and may be created anywhere
+(`[CORE-SCOPE-1]` #1).
+
+### 2.3 Lexical Child Scopes: `Strands.scope`
+
+`Strands.scope(Task<T, X>)` opens an explicit lexical Child Scope synchronously
+on the calling Virtual Thread (`[CORE-SCOPE-5]`):
+
+* Checked or unchecked exceptions `X` thrown directly by `task.run()` propagate
+  out of `Strands.scope(task)` with their static type `X` unwrapped (with any
+  undelivered reportable child failures attached via `addSuppressed`,
+  `[CORE-SCOPE-4]`, `[CORE-FAIL-4]` #1).
+* Failures arising during Normal-Exit Policy Actions (a failing undelivered
+  `Await and Report` Strand, or external interruption while awaiting) propagate
+  via `FailedTaskException.wrap(cause)` (`[CORE-SCOPE-4]`, `[CORE-FAIL-1]` #1).
+
+### 2.4 Scope-Exit Policy & `Strands.launch` (`[CORE-SCOPE-3]`, `[CORE-SCOPE-4]`)
+
+Every `Strand<T>` carries a **Scope-Exit Policy** controlling what happens if
+its Outcome is still **Undelivered** when its Owning Scope exits (full close
+choreography in `[CORE-SCOPE-4]`):
+
+| Policy | How Assigned | Normal Exit (if Undelivered) | Exceptional Exit (if Undelivered) |
+| :--- | :--- | :--- | :--- |
+| **`Unassigned`** *(default)* | Default on `async`, `toStrand`, `shield`, `StrandCompositions.*` | Escalates one `UndeliveredStrandOutcomeException` per Scope (`UNDELIVERED_STRAND_OUTCOME`) with reportable failures attached | Cancelled by Scope Shutdown; attaches reportable failure onto exiting failure |
+| **`Await and Report`** | `Strands.launch(VoidTask)` or `strand.onScopeExitAwaitAndReport()` | Fail-fast propagating await; first failure aborts normal exit via `FailedTaskException` | Cancelled by Scope Shutdown; attaches reportable failure onto exiting failure |
+| **`Cancel and Discard`** | `strand.onScopeExitCancelAndDiscard()`, or implicitly via `cancel()` / `*CancellingAfter` expiry | Cancelled after `Await and Report` Strands; primary Outcome discarded (unexpected cleanup failures escalate as `UNDELIVERED_CANCELLATION_CLEANUP_FAILURE`) | Cancelled by Scope Shutdown; primary Outcome discarded (unexpected cleanup failures attached onto exiting failure) |
+
+* **Explicit Policy Methods on `Strand<T>` (Event-First, Monotonic,
+  *Open*-Only)**: Using the `onScopeExit*` prefix separates deferred policy
+  registration from immediate `await*()` and `cancel()` actions in both code
+  reading and IDE autocomplete. Policies advance monotonically in one direction
+  — `Unassigned → Await and Report → Cancel and Discard` (or directly
+  `Unassigned → Cancel and Discard`), never backward:
+  * `@CanIgnoreReturnValue Strand<T> onScopeExitAwaitAndReport()` — requires the
+    exact *Open* Owning Scope and fails with `IllegalStateException` if already
+    `Cancel and Discard`; idempotent once `Await and Report`; returns `this` for
+    fluent chaining.
+  * `@CanIgnoreReturnValue Strand<T> onScopeExitCancelAndDiscard()` — requires
+    the exact *Open* Owning Scope (during *Shutting Down*, use unscoped
+    `strand.cancel()`, which also sets `Cancel and Discard`); idempotent once
+    `Cancel and Discard`; returns `this` for fluent chaining.
+  * No `scopeExitPolicy()` getter is exposed; once a Strand's Outcome is
+    **Delivered**, its policy has no effect at Scope exit.
+* **`Strands.launch(VoidTask<? extends Throwable>)`**: Annotated
+  `@CanIgnoreReturnValue` so fire-and-join side-effecting work does not trigger
+  unused-return warnings; spawns a `Strand<@Nullable Void>` preset to
+  `Await and Report` while still returning the handle so callers can opt out via
+  `cancel()` or `onScopeExitCancelAndDiscard()`.
+
+> [!WARNING]
+> **Primary-Outcome Discard Warning (`Cancel and Discard`):** Calling
+> `strand.cancel()` or `strand.onScopeExitCancelAndDiscard()` discards the
+> Strand's primary Outcome symmetrically on **both** normal and exceptional
+> Scope exit (even if the Strand had already completed in `State.FAILED` before
+> Scope exit), retaining only suppressed unwinding cleanup failures. Use
+> `Strands.launch(...)` or `onScopeExitAwaitAndReport()` for side-effecting
+> work whose failures must surface.
+
