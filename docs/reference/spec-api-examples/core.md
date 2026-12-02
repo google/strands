@@ -256,3 +256,130 @@ assert ee.getCause() instanceof CancellationException;
 // peer Independent Top-Level Scope on the same tree continues uncancelled until done.
 ```
 
+---
+
+## 3. Strand Lifecycle, Await, Observe & Control (`[CORE-STRAND-*]`)
+
+### `[CORE-STRAND-1]` Eight Public States, `CANCELLING` Unwinding & User-Thrown `CancellationException`
+
+```java
+// 1. User-thrown CancellationException / TimeoutException / InterruptedException /
+//    ScopeShutdownException enters general State.FAILED (never CANCELLED/TIMED_OUT/SCOPE_SHUTDOWN):
+Strand<String> userCancel = Strands.async(() -> {
+  throw new CancellationException("downstream RPC cancelled");
+});
+Result<String> r = userCancel.awaitResult();
+assert userCancel.state() == Strand.State.FAILED;
+assert r.failure() instanceof CancellationException;
+
+// 2. Cancelling a VT-backed Strand moves it through State.CANCELLING while
+//    unwinding its finally block, entering State.CANCELLED only once settled:
+Strand<@Nullable Void> unwinding = Strands.async(() -> {
+  try {
+    awaitBackendStream();
+  } finally {
+    closeSocketGracefully(); // While running: state() == CANCELLING, isTerminal() == false
+  }
+  return null;
+});
+// Assume 'unwinding' is currently RUNNING inside its try-block:
+unwinding.cancel(); // Non-blocking. Returns immediately (policy -> Cancel and Discard).
+// observeResultNow() returns Optional.empty() until finally completes.
+Result<@Nullable Void> finalOutcome = unwinding.awaitResult(); // Joins until Terminal.
+assert unwinding.state() == Strand.State.CANCELLED;
+assert unwinding.state().isTerminal();
+
+// 3. Multi-caller repeatability & first-trigger-wins:
+Strand<Object> repeatable = Strands.async(Object::new);
+assert repeatable.await() == repeatable.await(); // Identical memoized reference.
+
+Strand<String> timedOut = Strands.async(this::callBackend);
+timedOut.awaitResultCancellingAfter(Duration.ZERO);
+timedOut.cancel(); // Losing trigger: keeps TIMED_OUT (first trigger won).
+assert timedOut.state() == Strand.State.TIMED_OUT;
+```
+
+### `[CORE-STRAND-2]` Implicit Child Scope Confines Nested Work
+
+```java
+Strand<String> parent = Strands.async(() -> {
+  // Nested Strands spawned inside 'parent' are owned by parent's implicit
+  // Child Scope - they are guaranteed to terminate BEFORE 'parent' becomes Terminal.
+  Strands.launch(() -> writeAuditEntry());
+  return "ok";
+});
+String value = parent.await();
+// Audit entry is guaranteed finished before parent.await() returns ([CORE-EXEC-3] #4).
+```
+
+### `[CORE-STRAND-3]` Bridging External Execution (`Strands.toStrand`)
+
+```java
+// 1. Failed Future unwraps ExecutionException into exact root cause:
+CompletableFuture<String> failedFuture = CompletableFuture.failedFuture(new IOException("rpc"));
+Result<String> bridgedFail = Strands.toStrand(failedFuture).awaitResult();
+assert bridgedFail.failure() instanceof IOException;
+
+// 2. Externally cancelled Future enters general State.FAILED (NOT State.CANCELLED):
+CompletableFuture<String> externallyCancelled = new CompletableFuture<>();
+externallyCancelled.cancel(true);
+Strand<String> extStrand = Strands.toStrand(externallyCancelled);
+assert extStrand.awaitResult().failure() instanceof CancellationException;
+assert extStrand.state() == Strand.State.FAILED;
+
+// 3. Strands-initiated cancel forwards future.cancel(true) synchronously (non-joining)
+//    and transitions immediately to State.CANCELLED:
+CompletableFuture<String> pending = new CompletableFuture<>();
+Strand<String> bridged = Strands.toStrand(pending);
+bridged.cancel();
+assert pending.isCancelled();
+assert bridged.state() == Strand.State.CANCELLED;
+```
+
+### `[CORE-STRAND-4..6]` Await vs. Observe vs. Deadline-Cancelling Operations
+
+```java
+Strand<@Nullable String> slow = Strands.async(() -> fetchFromRemote());
+
+// 1. Pure passive observation (NEVER mutates 'slow' or its policy):
+Optional<Result<@Nullable String>> peek = slow.observeResultNow();
+Optional<Result<@Nullable String>> polled = slow.observeResultFor(Duration.ofMillis(20));
+// If still running: polled is Optional.empty(), slow keeps running untouched.
+// If Succeeded with null: polled is Optional.of(Result.ofValue(null)) (no NPE).
+
+// 2. Bounded Deadline Observe (waits up to 50 ms; on expiry initiates TIMED_OUT
+//    and returns empty without waiting for unwinding):
+Optional<Result<@Nullable String>> bounded =
+    slow.observeResultCancellingAfter(Duration.ofMillis(50));
+// On expiry: policy -> Cancel and Discard, initiates TIMED_OUT (CANCELLING),
+// returns Optional.empty() immediately.
+
+// 3. Blocking Deadline Await (composes observeResultCancellingAfter + await):
+Strand<String> rpc = Strands.async(() -> callBackend());
+try {
+  String resp = rpc.awaitCancellingAfter(Duration.ofMillis(100));
+} catch (FailedTaskException e) {
+  // On timeout: waited until rpc finished CANCELLING unwinding.
+  // rpc.state() == State.TIMED_OUT, e.getCause() instanceof TimeoutException,
+  // and any finally-block cleanup failure is in e.getCause().getSuppressed().
+}
+
+// 4. Duration.ZERO is ALWAYS an immediate 0 ms deadline (never "infinite"):
+Strand<String> inFlight = Strands.async(this::callBackend);
+Result<String> immediateTimeout = inFlight.awaitResultCancellingAfter(Duration.ZERO);
+assert inFlight.state() == Strand.State.TIMED_OUT;
+```
+
+### `[CORE-STRAND-5]` + `[COMP-RULES-1.2]` Cancellation Shield (`Strands.shield`)
+
+```java
+Strand<Config> sharedConfig = Strands.async(this::loadExpensiveConfig);
+
+// Wrap sharedConfig in a pure-coordination shield before handing to a timeout-bounded caller:
+Strand<Config> shielded = Strands.shield(sharedConfig);
+Optional<Result<Config>> quick = shielded.observeResultCancellingAfter(Duration.ofMillis(5));
+// Cancelling, timing out, or discarding an undelivered 'shielded' leaves
+// 'sharedConfig', its policy, and its Outcome Delivered status untouched.
+Config config = sharedConfig.await();
+```
+

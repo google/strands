@@ -298,3 +298,163 @@ choreography in `[CORE-SCOPE-4]`):
 > `Strands.launch(...)` or `onScopeExitAwaitAndReport()` for side-effecting
 > work whose failures must surface.
 
+---
+
+## 3. Work Interfaces & `Strand<T>` Surface
+
+### 3.1 Checked-Exception Functional Interfaces
+
+Strands defines four functional interfaces parameterized over a thrown
+`Throwable` type parameter `X` so checked exceptions compose cleanly inside
+lambdas without boilerplate `try`/`catch` wrappers. `Task<T, X>` and
+`Transform<I, O, X>` are **general throwing functional interfaces** (not
+inherently async — they execute inline on the calling thread when passed to
+`Strands.scope` or `Result`, and asynchronously on a Virtual Thread only when
+passed to `Strands.concurrent`, `Strands.async`, or `StrandGatherers`):
+
+| Functional Interface | Signature | Purpose |
+| :--- | :--- | :--- |
+| `Task<T extends @Nullable Object, X extends Throwable>` | `T run() throws X` | General throwing supplier (`Callable` with exact thrown type `X`) for `concurrent`, `scope`, `async`, and `Result.runCatching`. |
+| `VoidTask<X extends Throwable>` | `void run() throws X` | Side-effecting computation for `Strands.launch` and `StrandsRule.runVoid`. |
+| `Transform<I extends @Nullable Object, O extends @Nullable Object, X extends Throwable>` | `O apply(I input) throws X` | General throwing function for `StrandGatherers` and `Result` combinators. |
+| `EmitterTask<T extends @Nullable Object, X extends Throwable>` | `void run(Emitter<T> emitter) throws X, InterruptedException` | Backpressured element producer for `StrandStreams.fromEmitter`. |
+
+### 3.2 `Strand.State` & Core Early-Termination Failures (`[CORE-STRAND-1]`)
+
+`Strand.state()` returns one of **eight** public `Strand.State` enum constants.
+`Strand.State.isTerminal()` returns `false` for `READY`, `RUNNING`, `CANCELLING`
+and `true` for the five terminal states:
+
+| `Strand.State` | `isTerminal()` | Binary Outcome | Cause / Origin Rule |
+| :--- | :---: | :--- | :--- |
+| `READY` *(Schedulable)* | `false` | — | Created and awaiting execution. |
+| `RUNNING` | `false` | — | Actively executing or awaiting an external/composed computation. |
+| `CANCELLING` | `false` | — | Early termination initiated; unwinding cleanup before entering its promised specialized stop state. |
+| `SUCCEEDED` | `true` | **Succeeded** | Completed normally with `@Nullable T`. |
+| `FAILED` | `true` | **Failed** *(general)* | Task body, bridged `Future`, or Composition candidate threw **any** exception — including user-thrown `CancellationException`, `TimeoutException`, `InterruptedException`, `ScopeShutdownException`, or an externally cancelled `Future`. |
+| `CANCELLED` | `true` | **Failed** *(specialized)* | Stopped early by Strands `cancel()` or `Cancel and Discard` — synthesized `CancellationException`. |
+| `TIMED_OUT` *(Timed Out)* | `true` | **Failed** *(specialized)* | Stopped early by a Strands deadline (`*CancellingAfter` or Gatherer `elementTimeout`) — synthesized `TimeoutException`. |
+| `SCOPE_SHUTDOWN` *(Scope Shutdown)* | `true` | **Failed** *(specialized)* | Stopped early by Owning Scope **Scope Shutdown** or pre-interrupted before first permit turn — synthesized unchecked `ScopeShutdownException`. |
+
+Specialized stop states (`CANCELLED`, `TIMED_OUT`, `SCOPE_SHUTDOWN`) are
+reserved strictly for Strands-initiated early termination — never inferred from
+an exception class thrown by user code or a bridged `Future`. The three **Core
+Early-Termination Failures** (`CancellationException`, `TimeoutException`,
+`ScopeShutdownException`) are mutually distinct from each other and from JVM
+`InterruptedException` (used strictly for cooperative Virtual Thread
+interruption and waiter interruption), keeping waiter interruption, task
+failures, explicit cancellation, deadlines, and Scope Shutdown unambiguous.
+
+### 3.3 `Strands` Strand Factories & `Strand<T>` Surface
+
+```java
+public final class Strands {
+  public static <T extends @Nullable Object> Strand<T> async(
+      Task<T, ? extends Throwable> task);
+  @CanIgnoreReturnValue
+  public static Strand<@Nullable Void> launch(VoidTask<? extends Throwable> task);
+  public static <T extends @Nullable Object> Strand<T> toStrand(
+      Future<? extends T> future);
+  public static <T extends @Nullable Object> Strand<T> shield(
+      Strand<? extends T> strand);
+}
+
+public interface Strand<T extends @Nullable Object> {
+  State state();
+  void cancel();
+  @CanIgnoreReturnValue Strand<T> onScopeExitAwaitAndReport();
+  @CanIgnoreReturnValue Strand<T> onScopeExitCancelAndDiscard();
+
+  T await() throws InterruptedException;
+  Result<T> awaitResult() throws InterruptedException;
+  T awaitCancellingAfter(Duration timeout) throws InterruptedException;
+  Result<T> awaitResultCancellingAfter(Duration timeout) throws InterruptedException;
+  Optional<Result<T>> observeResultNow();
+  Optional<Result<T>> observeResultFor(Duration timeout) throws InterruptedException;
+  Optional<Result<T>> observeResultCancellingAfter(Duration timeout)
+      throws InterruptedException;
+}
+```
+
+* **`Strands.async(Task<T, ? extends Throwable>)`** (`[CORE-STRAND-2]`): Starts
+  a Managed Execution `Strand<T>` in the current *Open* Owning Scope (default
+  policy `Unassigned`).
+* **`Strands.toStrand(Future<? extends T>)`** (`[CORE-STRAND-3]`): Adapts an
+  external `Future<? extends T>` into a `Strand<T>` in the current *Open* Owning
+  Scope (default policy `Unassigned`), unwrapping `ExecutionException` causes
+  (`[CORE-FAIL-1]` #2), mapping externally cancelled futures to `State.FAILED`
+  with `CancellationException`, and forwarding early termination via
+  `future.cancel(true)`.
+* **`Strands.shield(Strand<? extends T> strand)`** (`[CORE-STRAND-1]`,
+  `[CORE-STRAND-5]`, `[COMP-RULES-1.2]`): Returns a pure-coordination
+  cancellation-shielded `Strand<T>` in the current *Open* Owning Scope (default
+  policy `Unassigned`; synchronously rejects `null` with `NullPointerException`
+  and targets outside `[CORE-SCOPE-1]` downward visibility with
+  `IllegalArgumentException`) that mirrors `strand`'s Terminal Outcome
+  (`SUCCEEDED`, or general `FAILED` with unwrapped cause) and marks `strand`'s
+  Outcome **Delivered** strictly when the shield's own mirrored Outcome becomes
+  **Delivered**. Cancelling, timing out, or discarding an undelivered shield
+  affects only the shield — leaving `strand`, its Scope-Exit Policy, and its
+  **Outcome Delivered** status untouched.
+* **`Strand.cancel()`** (`[CORE-STRAND-5]`): Unscoped, thread-safe, idempotent,
+  and non-blocking; atomically transitions the Strand's policy to
+  `Cancel and Discard` and initiates `CANCELLED` if Non-Terminal (no-op on
+  state once Terminal), without marking the Outcome **Delivered**.
+* **Scope Visibility Enforcement (`[CORE-SCOPE-1]`)**: All Outcome Access
+  methods (`await*`, `observeResult*`) require the calling Virtual Thread to be
+  in the Strand's Owning Scope or a Descendant Scope (*Open* or *Shutting
+  Down*); otherwise they throw `IllegalStateException`. Only `state()` and
+  `cancel()` are unscoped.
+
+---
+
+## 4. Await vs. Observe API Design (`[CORE-STRAND-4]`, `[CORE-STRAND-6]`)
+
+### 4.1 Two-Tier Primitive Layering & Naming Rationale
+
+Timed waiting on an asynchronous handle can express two opposite intents:
+
+1. **Non-mutating observation** ("Wait up to 50 ms to see if it finished; if
+   not, leave the Strand running untouched").
+2. **Lifecycle-mutating deadline** ("Wait up to 50 ms; if still running, cancel
+   the Strand with `TIMED_OUT`").
+
+Overloading `await(Duration)` hides the destructive side effect on multi-reader
+Strands. Strands therefore structures `Strand<T>` into **Tier 1 pure
+primitives** and **Tier 2 explicit cancelling combinations**, and omits bare
+`Optional<@NonNull T>` observe methods (avoiding Java `Optional` NPE traps on
+`null` / `Void` Strands):
+
+* **Tier 1 — Core Primitives**:
+  * Pure read-only Outcome Access: `await()`, `awaitResult()`,
+    `observeResultNow()`, `observeResultFor(Duration)`
+  * Pure non-blocking early termination: `cancel()`
+* **Tier 2 — Concise Deadline-Cancelling Combinations**:
+  * `observeResultCancellingAfter(Duration)` — bounded Containerized observation
+    that initiates `TIMED_OUT` (`Cancel and Discard`) and returns
+    `Optional.empty()` non-blockingly on expiry.
+  * `awaitCancellingAfter(Duration)` / `awaitResultCancellingAfter(Duration)` —
+    semantically composes `observeResultCancellingAfter(timeout)` followed by
+    `await()` / `awaitResult()` if empty, waiting until `isTerminal()` (after
+    `CANCELLING` cleanup finishes) before delivering the final Outcome.
+
+### 4.2 Complete `Strand<T>` Outcome Access Matrix
+
+All `Duration` methods reject `null` (`NullPointerException`) and negative
+durations (`IllegalArgumentException`) before checking termination, and treat
+**`Duration.ZERO` as an immediate `0 ms` deadline/window** (never "infinite").
+Interrupting a waiting caller on any suspending wait always detaches cleanly
+without mutating the target Strand (beyond any deadline that already expired
+before interruption), clears the caller's interrupted status per standard Java
+convention, and throws `InterruptedException` (`[CORE-FAIL-2]`).
+
+| Method | Mutates Strand / Policy? | `SUCCEEDED` | `FAILED` / `CANCELLED` / `TIMED_OUT` / `SCOPE_SHUTDOWN` | Non-Terminal / Expiry | Marks Delivered? |
+| :--- | :---: | :--- | :--- | :--- | :---: |
+| `T await() throws InterruptedException` | No | `@Nullable T` | Throws `FailedTaskException` | Parks until Terminal | On delivery |
+| `Result<T> awaitResult() throws InterruptedException` | No | `Result.Ok<T>` | `Result.Failed<T>` | Parks until Terminal | On delivery |
+| `T awaitCancellingAfter(Duration) throws InterruptedException` | On expiry (`Cancel and Discard` + `TIMED_OUT`) | `@Nullable T` | Throws `FailedTaskException` | Initiates `TIMED_OUT` (`CANCELLING`), then waits until Terminal & delivers | On delivery |
+| `Result<T> awaitResultCancellingAfter(Duration) throws InterruptedException` | On expiry (`Cancel and Discard` + `TIMED_OUT`) | `Result.Ok<T>` | `Result.Failed<T>` | Initiates `TIMED_OUT` (`CANCELLING`), then waits until Terminal & delivers | On delivery |
+| `Optional<Result<T>> observeResultNow()` *(no `InterruptedException`)* | No | `Optional.of(Ok)` | `Optional.of(Failed)` | `Optional.empty()` immediately (incl. `CANCELLING`) | Only when present |
+| `Optional<Result<T>> observeResultFor(Duration) throws InterruptedException` | No | `Optional.of(Ok)` | `Optional.of(Failed)` | Parks up to window (`ZERO` = immediate); returns `Optional.empty()` | Only when present |
+| `Optional<Result<T>> observeResultCancellingAfter(Duration) throws InterruptedException` | On expiry (`Cancel and Discard` + `TIMED_OUT`) | `Optional.of(Ok)` | `Optional.of(Failed)` | Checks interrupt even on `ZERO`; on expiry sets `Cancel and Discard`, initiates `TIMED_OUT` (`CANCELLING`), returns `Optional.empty()` immediately | Only when present |
+

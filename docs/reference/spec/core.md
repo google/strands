@@ -553,3 +553,213 @@ Scopes**, each bound to an **External Completion Handle**:
   * *Listener Exception Isolation*: Listener-dispatch exceptions are isolated so
     remaining registered termination listeners still run.
 
+---
+
+## 4. Strand Lifecycle, Outcome Access & Control (`[CORE-STRAND-*]`)
+
+### `[CORE-STRAND-1]` State Machine, Early-Termination Initiation & Repeatability
+
+Every Strand progresses monotonically to **exactly one** **Terminal** state,
+falling into two binary **Outcome** classes (**Succeeded** vs. **Failed**),
+where **Failed** telescopes into general *Failed* plus three specialized
+Strands-initiated early-stop states for observability and semantics:
+
+| Lifecycle State | Terminal | Binary Outcome | Semantic Meaning |
+| :--- | :---: | :--- | :--- |
+| **Schedulable** | No | — | Registered on the Execution Tree and eligible to run prior to its first permit turn. |
+| **Running** | No | — | Scheduled onto the tree at least once and not yet Cancelling or Terminal (including while suspended). |
+| **Cancelling** | No | — | Early-termination initiated on an Active Non-Terminal Strand; unwinding its Virtual Thread and implicit Child Scope (`[CORE-STRAND-2]`) or synchronously forwarding upstream cancellation (`[CORE-STRAND-3]`) before entering its promised specialized stop state. |
+| **Succeeded** | Yes | **Succeeded** | Completed normally with a result value (which may be null or void). |
+| **Failed** | Yes | **Failed** *(general)* | Task body, bridged External Execution, or aggregated pure-coordination Strand failed with any unwrapped exception (including user-thrown cancellation, timeout, scope-shutdown, or interruption exceptions, or an externally cancelled bridged External Execution). |
+| **Cancelled** | Yes | **Failed** *(specialized)* | Stopped early by explicit **Cancel** (`[CORE-STRAND-5]`) or `Cancel and Discard` (`[CORE-SCOPE-4]`). |
+| **Timed Out** | Yes | **Failed** *(specialized)* | Stopped early by a Strands deadline (**Deadline Observe** `[CORE-STRAND-6]`, **Deadline Await** `[CORE-STRAND-4]`, or companion-specification deadlines). |
+| **Scope Shutdown** | Yes | **Failed** *(specialized)* | Stopped early by its Owning Scope's **Scope Shutdown** (`[CORE-SCOPE-4]`) or pre-interrupted before its first permit turn (`[CORE-STRAND-2]`). |
+
+#### Creation Paths, Early-Termination Initiation & Immutability
+
+* Every Strand follows one of two state-transition paths:
+  1. **Active Strand Creation**: **Managed Execution** Strands
+     (`[CORE-STRAND-2]`) start in *Schedulable* under the Single-Execution
+     Permit (`[CORE-EXEC-1]`, `[CORE-EXEC-5]`); bridged **External Execution**
+     (`[CORE-STRAND-3]`) and pure-coordination Strands start in either
+     *Schedulable* or directly in *Running*. Every Active Strand obeys one
+     uniform transition graph:
+     * *Schedulable* → *Running* | *Cancelling*
+     * *Running* → *Succeeded* | *Failed* | *Cancelling*
+     * *Cancelling* → *Cancelled* | *Timed Out* | *Scope Shutdown* *(promised
+       specialized stop state)*
+  2. **Immediate-Terminal Fast Path (Optional)**: When a Strand's Outcome is
+     already fixed at creation without requiring Virtual Thread execution, an
+     implementation **may** return an **Immediate-Terminal** Strand directly in
+     its **Terminal** state (*Succeeded*, or *Failed* with unwrapped cause per
+     `[CORE-FAIL-1]`), satisfying all **Terminal** Strand invariants and
+     contributing to **Lifecycle Counts** without emitting **Execution Timing
+     Milestones** (`[ENV-OBS-1]`).
+* **Early-Termination Initiation**: Initiating an early stop (*Cancelled*,
+  *Timed Out*, or *Scope Shutdown*) on a **Non-Terminal** Active Strand
+  atomically transitions it into *Cancelling* and locks its promised specialized
+  stop state and synthesized non-null **Core Early-Termination Failure** cause
+  (first trigger wins atomically; subsequent triggers while *Cancelling* or
+  **Terminal** leave state and promised cause unchanged; *Cancelled* and *Timed
+  Out* initiations apply `[CORE-SCOPE-3]` **Implicit Scope-Exit Opt-Out**
+  atomically before or with initiation), forwards cancellation to any
+  downstream execution owned or aggregated by the Strand, and returns without
+  waiting for Managed Execution unwinding:
+  * **Managed Execution** Strands cooperatively interrupt their Virtual Thread
+    and transition from *Cancelling* to their promised **Terminal** state once
+    unwinding and cleanup finish (at stage 5 of `[CORE-EXEC-6]` per
+    `[CORE-STRAND-2]`, attaching unexpected unwinding failures as suppressed per
+    `[CORE-FAIL-4]` #1).
+  * **Bridged External Execution** Strands forward cancellation synchronously
+    while in *Cancelling* and transition immediately to their promised
+    **Terminal** state before initiation returns (`[CORE-STRAND-3]`).
+    **Pure-Coordination** Strands either finalize synchronously before
+    initiation returns (when starting in *Running*) or unwind asynchronously
+    before entering their promised **Terminal** state (when starting in
+    *Schedulable*).
+* **Multi-Caller Reference Repeatability**: Any number of callers within
+  `[CORE-SCOPE-1]` visibility may perform **Outcome Access** repeatedly and
+  receive the identical memoized value reference or failure cause *(Strands
+  memoizes the reference itself without cloning or resetting mutable or
+  single-use values such as streams or iterators)*.
+* **Passive Lifecycle State Inspection**: Reading lifecycle state is unscoped,
+  thread-safe, non-blocking (reporting *Cancelling* while unwinding and
+  **Terminal** only once cleanup finishes per `[CORE-EXEC-3]` #4), and never
+  exposes the Outcome or marks it **Delivered**.
+
+### `[CORE-STRAND-2]` Starting Managed Execution Strands
+
+Creating a **Managed Execution** Strand binds the Strand handle to the caller's
+*Open* **Owning Scope** (`[CORE-SCOPE-1]`), starts a Virtual Thread running the
+`[CORE-EXEC-6]` envelope, and returns the Strand in *Schedulable* while the
+caller retains the permit:
+
+* **First Permit Turn (`[CORE-EXEC-6]` #1)**: If the Strand already entered
+  *Cancelling* while *Schedulable* or if its Virtual Thread is already
+  interrupted before starting (initiating `[CORE-STRAND-1]` *Scope Shutdown*,
+  transitioning *Schedulable* → *Cancelling*), stages 2–4 are skipped and stage
+  5 transitions the Strand from *Cancelling* to its promised **Terminal** state;
+  otherwise it enters *Running*.
+* **Implicit Child Scope & Finalization (`[CORE-EXEC-6]` #2–#5)**: While
+  *Running*, the Strand executes its body inside an implicit **Child Scope** of
+  the Owning Scope — inheriting downward visibility (`[CORE-SCOPE-1]`) while
+  confining all child Strands, Child Scopes, and scope-bound facilities created
+  inside the body to that implicit Child Scope. Stage 5 commits *Succeeded* or
+  *Failed* if the Strand remained *Running* through stages 2–4 (`[CORE-FAIL-1]`,
+  `[ENV-CTX-1]`), or its promised **Terminal** stop state if it entered
+  *Cancelling* (`[CORE-FAIL-4]`, `[CORE-EXEC-3]` #4).
+
+### `[CORE-STRAND-3]` Bridging External Execution
+
+Bridging **External Execution** binds a Strand to the current *Open* **Owning
+Scope** (`[CORE-SCOPE-1]`), resolving to *Succeeded* or *Failed* with unwrapped
+cause per `[CORE-STRAND-1]` and `[CORE-FAIL-1]`:
+
+* **Cause Unwrapping**: External execution wrappers with a non-null cause and
+  nested failure-propagation wrappers are normalized at the bridge boundary per
+  `[CORE-FAIL-1]`.
+* **Upstream Cancellation Forwarding & Synchronous Finalization**: When an
+  early-termination trigger first transitions a **Non-Terminal** bridged Strand
+  into *Cancelling* (`[CORE-STRAND-1]` — duplicate or post-**Terminal** triggers
+  are no-ops), the Strand:
+  * *Non-Joining Upstream Forwarding*: forwards cooperative interrupting
+    cancellation upstream non-joiningly (without waiting for the external
+    runtime's own execution or cleanup to finish per `[CORE-EXEC-3]` #4).
+  * *Failure Isolation*: catches any exception thrown by upstream cancellation
+    forwarding — absorbing `InterruptedException` while restoring the calling
+    thread's interrupted condition, and attaching any non-interruption exception
+    as suppressed onto the promised stop cause per `[CORE-FAIL-4]` #1 so
+    cancellation and **Scope Shutdown** loops never abort.
+  * *Synchronous Finalization*: transitions immediately from *Cancelling* to its
+    promised **Terminal** state before initiation returns (while any internal
+    bridge resources are still cleaned up before the Owning Scope exits per
+    `[CORE-SCOPE-2]`).
+* **External Boundary**: External Execution runs outside the Single-Execution
+  Permit (`[CORE-EXEC-1]`) and receives no retroactive Logical Context
+  (`environment.md`).
+
+### `[CORE-STRAND-4]` Awaiting (`Await` & `Deadline Await`)
+
+Both **Await** (unbounded pure **Outcome Access**) and **Deadline Await**
+(bounded **Outcome Access** + **Early-Terminating Control Action** with
+non-negative **Deadline** `>= 0`) wait for a **Terminal** Outcome, follow
+`[CORE-FAIL-2]` **Blocking Wait Protocol**, deliver the Strand's Outcome in
+**Propagating** or **Containerized** mode (`[CORE-FAIL-3]`), and mark the
+Outcome **Delivered** upon delivery:
+
+* **Unbounded Await (`Outcome Access` Only)**: Parks at a **Suspension Point**
+  (`[CORE-EXEC-2]`) until **Terminal** and delivers the Outcome. Interrupting
+  the waiting caller detaches cleanly without mutating the target Strand
+  (`[CORE-FAIL-2]`).
+* **Deadline Await (`Outcome Access` + `Early-Terminating Control Action`)**:
+  Semantically composes **Deadline Observe** (`[CORE-STRAND-6]`) with the
+  supplied non-negative **Deadline** (`>= 0`) followed by **Await** if
+  **Deadline Observe** returns empty — so if the Deadline expires before
+  **Terminal** (including for a `0` Deadline on a Non-Terminal Strand), Strands
+  initiates *Timed Out* (`[CORE-STRAND-1]`) and then enters **Await** until
+  **Terminal** before delivering the Strand's final Outcome (including any
+  unwinding/cancellation cleanup failures suppressed per `[CORE-FAIL-4]` #1).
+  Interrupting the waiting caller before the Deadline detaches cleanly without
+  mutating the target Strand; interrupting the caller after the Deadline already
+  initiated *Timed Out* detaches from the post-timeout **Await** while the
+  initiated timeout stands (`[CORE-FAIL-2]`).
+
+### `[CORE-STRAND-5]` Non-Blocking Cancellation & Cancellation Shielding
+
+* **Non-Blocking Cancellation (`Early-Terminating Control Action` Only)**:
+  **Cancel** is unscoped (`[CORE-SCOPE-1]`), thread-safe, idempotent, and
+  non-blocking: it applies `[CORE-SCOPE-3]` **Implicit Scope-Exit Opt-Out**
+  (even if the Strand is already **Terminal** or called outside the Owning
+  Scope, without marking Outcome **Delivered**) and invokes `[CORE-STRAND-1]`
+  **Early-Termination Initiation** into *Cancelled*, returning without waiting
+  for Managed Execution unwinding.
+* **Cancellation Shielding**: Creating a cancellation shield for a visible
+  target Strand in the current *Open* **Owning Scope** (synchronously rejecting
+  null or targets outside `[CORE-SCOPE-1]` downward visibility per §1.4) returns
+  a pure-coordination Strand (`[CORE-STRAND-1]`, default policy `Unassigned`)
+  that mirrors the target's **Terminal** Outcome (*Succeeded*, or general
+  *Failed* with unwrapped cause per `[CORE-FAIL-1]`) and marks the target's
+  Outcome **Delivered** strictly when the shield's own mirrored Outcome becomes
+  **Delivered**. Initiating early termination (*Cancelled*, *Timed Out*, or
+  *Scope Shutdown*) or discarding an undelivered shield affects only the shield
+  — leaving the target Strand, its **Scope-Exit Policy**, and its **Outcome
+  Delivered** status untouched.
+
+### `[CORE-STRAND-6]` Observing (`Observe` & `Deadline Observe`)
+
+Both **Observe** and **Deadline Observe** are **Containerized** **Outcome
+Access** (`[CORE-FAIL-3]`) operations allowed to return an empty indicator
+before **Terminal**, following `[CORE-FAIL-2]` **Blocking Wait Protocol**:
+
+* **Observe (`Outcome Access` Only, `Observation Window >= 0`)**:
+  * **If Terminal**: Returns the **Terminal** Outcome container (uniformly
+    supporting **Succeeded** null/void values as well as **Failed** Outcomes)
+    and marks the Outcome **Delivered**.
+  * **If Non-Terminal**: For a `0` Observation Window, returns an empty
+    indicator immediately without suspending; for a positive Observation Window,
+    parks up to the window and returns the Outcome container (marking
+    **Delivered**) if the Strand becomes **Terminal** before expiry, or returns
+    an empty indicator without throwing and without marking **Delivered** if
+    still Non-Terminal (including while *Cancelling*).
+  * **Zero Lifecycle Side Effects**: An expiring Observation Window or
+    interrupted waiter **never** times out, interrupts, cancels, or changes the
+    policy of the observed Strand.
+* **Deadline Observe (`Outcome Access` + `Early-Terminating Control Action`,
+  `Deadline >= 0`)**:
+  * **If already Terminal**: Returns the Outcome container immediately without
+    suspending or checking caller interruption (`[CORE-FAIL-2]`) and marks the
+    Outcome **Delivered**.
+  * **If Non-Terminal**: Checks caller interruption (even for a `0` **Deadline**
+    per `[CORE-FAIL-2]`) and parks up to the non-negative **Deadline** (for `0`,
+    expires immediately without suspending once confirmed non-interrupted).
+    Termination vs. Deadline expiry is decided atomically: if the Strand becomes
+    **Terminal** before the Deadline fires, returns the Outcome container and
+    marks the Outcome **Delivered**; if the Deadline fires first while
+    Non-Terminal, invokes `[CORE-STRAND-1]` **Early-Termination Initiation**
+    (*Timed Out*, applying `[CORE-SCOPE-3]` **Implicit Scope-Exit Opt-Out**),
+    and returns an empty indicator without waiting for Managed Execution
+    unwinding and without marking the Outcome **Delivered** (even if the target
+    subsequently becomes **Terminal** before the caller re-acquires the permit).
+    Interrupting the waiting caller before Deadline expiry detaches cleanly
+    without mutating the target Strand or its policy (`[CORE-FAIL-2]`).
+
