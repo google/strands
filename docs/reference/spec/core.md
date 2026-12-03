@@ -57,7 +57,7 @@ Strands builds on four JVM platform primitives (`[CORE-EXEC-1]`,
 | JVM Concept | Definition |
 | :--- | :--- |
 | **Virtual Thread** | A lightweight JVM thread executing sequential code that can bind to a **Custom Virtual-Thread Scheduler** rather than holding an OS carrier thread while suspended. |
-| **Custom Virtual-Thread Scheduler** | Host-JVM capability to bind a `Thread.Builder.OfVirtual` to a custom `java.util.concurrent.Executor` scheduler rather than the default carrier pool (`[CORE-EXEC-1]`). Standard OpenJDK (JDK 25–28) does not yet expose a public API for this; Strands relies on reflective access to `java.lang.ThreadBuilders$VirtualThreadBuilder(Executor)` (requiring `--add-opens java.base/java.lang=...`) until a public OpenJDK pluggable-scheduler API ships. |
+| **Custom Virtual-Thread Scheduler** | Host-JVM capability to bind a `Thread.Builder.OfVirtual` to a custom `java.util.concurrent.Executor` scheduler rather than the default carrier pool (`[CORE-EXEC-1]`). *(Non-normative portability note: standard OpenJDK currently requires `--add-opens java.base/java.lang=...` until a public pluggable-scheduler API ships; see `architecture.md` for reflective vs. native binding mechanics.)* |
 | **Suspension Point** | Any virtual-thread unmount point — blocking waits (thread joins, lock or monitor waits, or non-pinning I/O) or explicit cooperative yields — where the JVM unmounts a non-pinned Virtual Thread from its carrier thread. *(CPU-intensive code without unmount points and carrier-pinning native foreign-function or class-initialization frames do not unmount and are not Suspension Points.)* |
 | **`InterruptedException`** | Java's standard cooperative thread-interruption exception (`java.lang.InterruptedException`) raised by `Thread.interrupt()` during waiter interruption (`[CORE-FAIL-2]`) or blocking unwinding (`[CORE-FAIL-4]`). |
 
@@ -72,7 +72,7 @@ Strands builds on four JVM platform primitives (`[CORE-EXEC-1]`,
 | **External Execution** | Asynchronous work running outside Strands's permit, Suspension Points, and **Logical Context** (`environment.md`); when bridged (`[CORE-STRAND-3]`), a **Strand** tracks its **Outcome** and forwards cancellation. |
 | **Scope** | A structured concurrency unit that owns child Scopes, Strands, and Managed Execution so no owned child outlives it (`[CORE-SCOPE-2]`, `[CORE-SCOPE-4]`). |
 | **Top-Level Scope** & **Child Scope** | A **Top-Level Scope** (`[CORE-SCOPE-7]`) roots an independent Scope hierarchy on an Execution Tree. A **Child Scope** nests inside an ancestor Scope — either an explicit (lexical) Child Scope executing synchronously on the calling Virtual Thread (`[CORE-SCOPE-5]`) or an implicit Child Scope opened for a Managed Execution Strand on its Virtual Thread (`[CORE-STRAND-2]`). A **Descendant Scope** is any Child Scope nested directly or transitively inside an ancestor Scope. |
-| **External Completion Handle** | The thread-safe handle returned outside a Scope when starting a **Top-Level Scope** (`[CORE-SCOPE-7]`) or bridged child Strand (`[INTEROP-SPI-SCOPE-1]`), exposing asynchronous completion, non-joining cooperative cancellation, and unbounded or bounded interruptible termination joins. |
+| **External Completion Handle** | The thread-safe handle returned when starting a **Top-Level Scope** (`[CORE-SCOPE-7]`) or bridged child Strand (`[INTEROP-SPI-SCOPE-1]`), exposing completion, cooperative cancellation, and *Terminated* observation. |
 | **Owning Scope** | The Scope to which a Strand is permanently bound at creation (`[CORE-SCOPE-1]`), fixing its maximum lifetime and visibility. |
 | **Strand** | A multi-reader handle in an **Owning Scope** tracking an asynchronous **Outcome**, an **Outcome Delivered** status, and a **Scope-Exit Policy** — backed by **Managed Execution** running in an implicit **Child Scope** (`[CORE-STRAND-2]`), **External Execution** (`[CORE-STRAND-3]`), or pure-coordination Strands defined by companion specifications. |
 | **Terminal** | A Strand is **Terminal** once any associated **Managed Execution** Virtual Thread, implicit **Child Scope** close, and cleanup (or synchronous upstream cancellation forwarding for bridged **External Execution** per `[CORE-STRAND-3]`) have finished and its final state and **Outcome** are permanently fixed (`[CORE-STRAND-1]`, `[CORE-EXEC-3]`). |
@@ -188,15 +188,16 @@ An Execution Tree establishes five *happens-before* relationships:
    *happen-before* the first action inside that Scope.
 2. **Scope Exit**: All actions inside a Scope (its primary body and owned
    children) prior to Scope termination *happen-before* any action observing or
-   continuing past that Scope's exit (including completion of a **termination
-   join** or **joining cancellation** on an External Completion Handle that
-   observes *Terminated* per `[CORE-SCOPE-7]`), with one boundary case:
+   continuing past that Scope's exit (including any `[CORE-SCOPE-7]` External
+   Completion Handle operation or listener that observes *Terminated*), with one
+   boundary case:
    * *Non-Joining External Completion Handle Cancellation (`[CORE-SCOPE-7]`)*:
      Non-joining direct cancellation resolves the handle immediately before the
      Top-Level Scope finishes Scope Shutdown and Exit Join (`[CORE-SCOPE-4]`)
      and reaches *Terminated*.
 3. **Execution Entry**: Actions on the initiating thread prior to starting
-   Managed Execution *happen-before* the first action on its Virtual Thread.
+   **Managed Execution** or enqueuing a **Permit-Sharing Callback Turn**
+   (`interop-spi.md`) *happen-before* the first action of that execution.
    *(External Execution start visibility is governed externally prior to
    bridging.)*
 4. **Strand Termination**: All actions by Managed Execution prior to a Strand
@@ -243,13 +244,14 @@ five-stage envelope under the Execution Tree's Single-Execution Permit
    envelope proceeds directly to stage 5 (**Finalize**).
 2. **Logical Context Install**: Installs the captured **Logical Context** (or
    **Logical Context Snapshot**) per `[ENV-CTX-1]` #2. If install throws, user
-   code does not run and the failure routes identically to user code throwing
-   before its first statement.
+   code does not run and its failure outcome routes identically to user code
+   throwing before its first statement (with Top-Level Scopes skipping *Open*
+   and `[ENV-OBS-1]` Active Entry per `[CORE-SCOPE-7]` and `[ENV-OBS-1]`).
 3. **Body & Scope Drain**: Runs the user body (inside its Top-Level Scope per
-   `[CORE-SCOPE-7]`, its implicit Child Scope per `[CORE-STRAND-2]`, or the
-   current Scope for **Outcome-Less Managed Execution**) and completes any
-   associated Scope close and Post-Barrier Outcome Disposition (`[CORE-SCOPE-4]`
-   Part 1 and Part 2).
+   `[CORE-SCOPE-7]`, its implicit Child Scope per `[CORE-STRAND-2]`, or its
+   captured Owning Scope for **Outcome-Less Managed Execution** per
+   `[INTEROP-SPI-SCOPE-1]`) and completes any associated Scope close and
+   Post-Barrier Outcome Disposition (`[CORE-SCOPE-4]` Part 1 and Part 2).
 4. **Unconditional Logical Context Restore**: Restores installed **Logical
    Context** per `[ENV-CTX-1]` #3 after stage 3 completes and **before** stage 5
    (**Finalize**).
@@ -257,8 +259,12 @@ five-stage envelope under the Execution Tree's Single-Execution Permit
    **Terminal** (`[CORE-STRAND-1]`, `[CORE-STRAND-2]`), transitioning a
    Top-Level Scope to *Terminated* and resolving its External Completion Handle
    (`[CORE-SCOPE-7]`), or completing **Outcome-Less Managed Execution** —
-   emitting final `[ENV-OBS-1]` milestones and establishing `[CORE-EXEC-3]` #2 /
-   #4 *happens-before* visibility.
+   emitting final `[ENV-OBS-1]` **Completed** milestones for Scopes and Strands
+   (none for **Outcome-Less Managed Execution**) and establishing
+   `[CORE-EXEC-3]` #2 / #4 *happens-before* visibility. *(Resolution of a
+   Top-Level Scope's External Completion Handle may publish on the carrier
+   immediately after the Virtual Thread exits and releases the permit, while
+   preserving `[CORE-EXEC-3]` #2 *happens-before*.)*
 
 ---
 
@@ -301,11 +307,13 @@ child Scope outlives its Scope (bridged **External Execution** receives
 non-joining upstream cancellation per `[CORE-STRAND-3]`).
 
 * **Bounded Runtime Retention**: Runtime tracking structures must not retain
-  strong references to **Terminal** Strands whose Outcome was **Delivered**,
-  **Terminal** `Cancel and Discard` Strands with no suppressed unwinding cleanup
-  failures on a specialized stop cause (`[CORE-FAIL-4]`), or completed Top-Level
-  Scopes beyond what is required to satisfy active Scope and Outcome
-  invariants.
+  strong references to **Terminal** Strands with no remaining Scope-exit
+  obligation (**Delivered**, `Await and Report` in *Succeeded* — excluding
+  undelivered `[CORE-STRAND-5]` cancellation shields whose target still has a
+  Scope-exit obligation when the shield settles or receives that policy — or
+  `Cancel and Discard` with no **Reportable Failure(s)** per `[CORE-FAIL-4]`),
+  or completed Top-Level Scopes beyond what is required to satisfy active Scope
+  and Outcome invariants.
 
 ### `[CORE-SCOPE-3]` Scope-Exit Policy (Normal-Exit Actions & Outcome Disposition)
 
@@ -566,11 +574,11 @@ Strands-initiated early-stop states for observability and semantics:
 
 | Lifecycle State | Terminal | Binary Outcome | Semantic Meaning |
 | :--- | :---: | :--- | :--- |
-| **Schedulable** | No | — | Registered on the Execution Tree and eligible to run prior to its first permit turn. |
-| **Running** | No | — | Scheduled onto the tree at least once and not yet Cancelling or Terminal (including while suspended). |
-| **Cancelling** | No | — | Early-termination initiated on an Active Non-Terminal Strand; unwinding its Virtual Thread and implicit Child Scope (`[CORE-STRAND-2]`) or synchronously forwarding upstream cancellation (`[CORE-STRAND-3]`) before entering its promised specialized stop state. |
+| **Schedulable** | No | — | Created in its Owning Scope and awaiting execution. |
+| **Running** | No | — | Actively in progress (including while suspended) and not yet Cancelling or Terminal. |
+| **Cancelling** | No | — | Early-termination initiated on a Non-Terminal Strand; unwinding or forwarding cancellation before entering its promised specialized stop state. |
 | **Succeeded** | Yes | **Succeeded** | Completed normally with a result value (which may be null or void). |
-| **Failed** | Yes | **Failed** *(general)* | Task body, bridged External Execution, or aggregated pure-coordination Strand failed with any unwrapped exception (including user-thrown cancellation, timeout, scope-shutdown, or interruption exceptions, or an externally cancelled bridged External Execution). |
+| **Failed** | Yes | **Failed** *(general)* | Completed with any unwrapped exception (including user-thrown cancellation, timeout, scope-shutdown, or interruption exceptions, or an externally cancelled bridged execution). |
 | **Cancelled** | Yes | **Failed** *(specialized)* | Stopped early by explicit **Cancel** (`[CORE-STRAND-5]`) or `Cancel and Discard` (`[CORE-SCOPE-4]`). |
 | **Timed Out** | Yes | **Failed** *(specialized)* | Stopped early by a Strands deadline (**Deadline Observe** `[CORE-STRAND-6]`, **Deadline Await** `[CORE-STRAND-4]`, or companion-specification deadlines). |
 | **Scope Shutdown** | Yes | **Failed** *(specialized)* | Stopped early by its Owning Scope's **Scope Shutdown** (`[CORE-SCOPE-4]`) or pre-interrupted before its first permit turn (`[CORE-STRAND-2]`). |
@@ -661,7 +669,9 @@ cause per `[CORE-STRAND-1]` and `[CORE-FAIL-1]`:
 * **Upstream Cancellation Forwarding & Synchronous Finalization**: When an
   early-termination trigger first transitions a **Non-Terminal** bridged Strand
   into *Cancelling* (`[CORE-STRAND-1]` — duplicate or post-**Terminal** triggers
-  are no-ops), the Strand:
+  do not re-forward cancellation or alter state, while **Cancel** (including
+  post-**Terminal**) and *Timed Out* while *Cancelling* still apply
+  `[CORE-SCOPE-3]` **Implicit Scope-Exit Opt-Out**), the Strand:
   * *Non-Joining Upstream Forwarding*: forwards cooperative interrupting
     cancellation upstream non-joiningly (without waiting for the external
     runtime's own execution or cleanup to finish per `[CORE-EXEC-3]` #4).
@@ -757,9 +767,9 @@ before **Terminal**, following `[CORE-FAIL-2]` **Blocking Wait Protocol**:
     marks the Outcome **Delivered**; if the Deadline fires first while
     Non-Terminal, invokes `[CORE-STRAND-1]` **Early-Termination Initiation**
     (*Timed Out*, applying `[CORE-SCOPE-3]` **Implicit Scope-Exit Opt-Out**),
-    and returns an empty indicator without waiting for Managed Execution
-    unwinding and without marking the Outcome **Delivered** (even if the target
-    subsequently becomes **Terminal** before the caller re-acquires the permit).
-    Interrupting the waiting caller before Deadline expiry detaches cleanly
-    without mutating the target Strand or its policy (`[CORE-FAIL-2]`).
+    and returns an empty indicator without waiting for unwinding and without
+    marking the Outcome **Delivered** (even if the target becomes **Terminal**
+    synchronously during initiation or before the caller resumes). Interrupting
+    the waiting caller before Deadline expiry detaches cleanly without mutating
+    the target Strand or its policy (`[CORE-FAIL-2]`).
 

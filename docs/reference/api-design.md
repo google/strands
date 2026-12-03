@@ -33,10 +33,11 @@ tier:
    `EventListener`, `TimingMode`, `ContextPropagationOperator`, and
    `StrandsInterop`.
 2. **Core-Conserving Facilities** (`streams.md`,
-   `composition.md` — Scoped Streams, Concurrent Stream
-   Gatherers, and Multi-Strand Composition built strictly on Foundation
-   invariants) → Java surface: `StrandStreams`, `StrandGatherers`, and
-   `StrandCompositions`.
+   `composition.md`, `testing.md` — Scoped Streams, Concurrent Stream
+   Gatherers, Multi-Strand Composition, and the external JUnit 4 testing harness
+   built strictly on Foundation invariants) → Java surface: `StrandStreams`,
+   `StrandGatherers`, `StrandCompositions`, `StrandsRule`, `StrandsRuleConfig`,
+   and `StrandsAsserts`.
 3. **Ecosystem Adapters** *(planned `interop-*.md` — language and framework
    bridges built on Foundation + Interop SPI)*.
 
@@ -52,14 +53,16 @@ Across all public types and factory classes (`Strands`, `StrandCompositions`,
    domain to evolve independently.
 2. **Two-Road Recipe vs. Instantiation**:
    * **One-Liner Policy**: The only direct one-liner overload takes the final
-     scope-bound instantiation input(s) with all recipe defaults (no positional
+     instantiation input(s) with all recipe defaults (no positional
      configuration-knob overloads).
    * **Immutable `configure<Concept>()` Recipes**: All non-default configuration
      starts with an explicit `configure<Concept>()` method (never bare
      `configure()`), returns an immutable, `@CheckReturnValue`,
      Scope-independent, branchable recipe where every knob returns a new
      instance, and ends with the **exact same terminal method name** as the
-     one-liner — e.g., `StrandStreams.fromEmitter(task)` vs.
+     one-liner where a default one-liner exists (omitted for
+     `Environment.configureOverlay().overlay(base)`, where an empty overlay is a
+     no-op) — e.g., `StrandStreams.fromEmitter(task)` vs.
      `StrandStreams.configureEmittedStream().buffer(128).fromEmitter(task)`, and
      `StrandGatherers.map(fn)` vs.
      `StrandGatherers.configureGatherer().concurrency(16).map(fn)`.
@@ -95,21 +98,25 @@ Across all public types and factory classes (`Strands`, `StrandCompositions`,
    (so `try*` methods throw `NPE` on `null` rather than returning empty, and
    `cancelAndAwaitTermination(Duration)` rejects negative durations before
    cancelling). Wrong caller Scope state throws `IllegalStateException`, whereas
-   passing a foreign/invisible candidate argument (`StrandCompositions`,
-   `inCompletionOrder`) throws `IllegalArgumentException`.
+   passing a foreign/invisible candidate argument (e.g., `Strands.shield`,
+   `StrandCompositions`) throws `IllegalArgumentException`.
 7. **Null-Preserving Generics (`<T extends @Nullable Object>`)**: All
    value-bearing APIs preserve `null` values/elements faithfully and avoid bare
    `Optional<T>` where `null` is a valid result (hence `observeResultNow()`
    returns `Optional<Result<T>>`, not `Optional<T>`).
-8. **PECS Inputs, Wildcard-Free Returns**: Input parameters accept covariant/
-   contravariant wildcards (`Strand<? extends T>`,
+8. **PECS Inputs, Wildcard-Free Payload Returns**: Input parameters accept
+   covariant/contravariant wildcards (`Strand<? extends T>`,
    `Transform<? super T, ? extends R, ?>`, `Supplier<? extends Environment>`),
-   while return types remain wildcard-free (`Strand<List<T>>`,
-   `Stream<Strand<T>>`, `Result<R>`).
-9. **Checked-Exception Functional Interfaces Everywhere**: All user-lambda entry
-   points accept Strands's throwing functional interfaces (`Task`, `VoidTask`,
-   `Transform`, `EmitterTask`) so checked exceptions compose without `try`/
-   `catch` boilerplate.
+   while return types remain wildcard-free on payload and element types
+   (`Strand<List<T>>`, `Stream<Strand<T>>`, `Result<R>`), except JDK
+   `Gatherer<T, ?, R>`'s standard opaque accumulator state parameter `?`.
+9. **Checked-Exception Functional Interfaces for User Work**: Task bodies and
+   value transforms accept Strands's throwing functional interfaces (`Task`,
+   `VoidTask`, `Transform`, `EmitterTask`) so checked exceptions compose without
+   `try`/`catch` boilerplate; predicates, listeners/taps, suppliers, exception
+   factories, and raw `Runnable` hooks use standard JDK functional types (JUnit
+   4 failure assertions `assertRunFails` / `assertStrandFails` accept
+   `org.junit.function.ThrowingRunnable` to match `Assert.assertThrows`).
 
 ### 1.3 Document Map
 
@@ -223,12 +230,12 @@ Down* (`[CORE-SCOPE-4]`) — throws `IllegalStateException`:
 * `StrandStreams.fromEmitter(EmitterTask)`,
   `EmitterStreamConfig.fromEmitter(...)`, `StrandStreams.inCompletionOrder(...)`
 * Evaluating a `Stream` pipeline containing a `StrandGatherers` `Gatherer`
-* `StrandsInterop.currentAttachment()` (accepts any current Scope, including an
-  inner *Shutting Down* Child Scope, and throws `IllegalStateException` when
-  `Strands.inScope() == false`, keeping *"out of Scope"* distinct from *"in
-  Scope with no registered Attachment"*)
 
-By contrast, `StrandsInterop`'s lifecycle-conditional capture and lookup
+`StrandsInterop.currentAttachment()` likewise throws `IllegalStateException`
+when `Strands.inScope() == false` (keeping *"out of Scope"* distinct from *"in
+Scope with no registered Attachment"*), but as a read-only Execution Tree lookup
+it accepts any current Scope (*Open* or *Shutting Down*). By contrast,
+`StrandsInterop`'s lifecycle-conditional capture and lookup
 methods (`tryCaptureOpenScopeHandle()`, `findCurrentExecutionTreeHandle()`, and
 `findCurrentEnvironment()`) return `Optional.empty()` rather than throwing when
 outside their required Scope state. Conversely,
@@ -253,7 +260,8 @@ on the calling Virtual Thread (`[CORE-SCOPE-5]`):
   `[CORE-SCOPE-4]`, `[CORE-FAIL-4]` #1).
 * Failures arising during Normal-Exit Policy Actions (a failing undelivered
   `Await and Report` Strand, or external interruption while awaiting) propagate
-  via `FailedTaskException.wrap(cause)` (`[CORE-SCOPE-4]`, `[CORE-FAIL-1]` #1).
+  via `FailedTaskException.wrap(cause)` (restoring the calling thread's
+  interrupted status on interruption; `[CORE-SCOPE-4]`, `[CORE-FAIL-1]` #1).
 
 ### 2.4 Scope-Exit Policy & `Strands.launch` (`[CORE-SCOPE-3]`, `[CORE-SCOPE-4]`)
 
@@ -263,9 +271,9 @@ choreography in `[CORE-SCOPE-4]`):
 
 | Policy | How Assigned | Normal Exit (if Undelivered) | Exceptional Exit (if Undelivered) |
 | :--- | :--- | :--- | :--- |
-| **`Unassigned`** *(default)* | Default on `async`, `toStrand`, `shield`, `StrandCompositions.*` | Escalates one `UndeliveredStrandOutcomeException` per Scope (`UNDELIVERED_STRAND_OUTCOME`) with reportable failures attached | Cancelled by Scope Shutdown; attaches reportable failure onto exiting failure |
+| **`Unassigned`** *(default)* | Default on `async`, `toStrand`, `shield`, `StrandCompositions.*` | Cancelled by Scope Shutdown; escalates one `UndeliveredStrandOutcomeException` per Scope (`UNDELIVERED_STRAND_OUTCOME`) with reportable failures attached | Cancelled by Scope Shutdown; attaches reportable failure onto exiting failure |
 | **`Await and Report`** | `Strands.launch(VoidTask)` or `strand.onScopeExitAwaitAndReport()` | Fail-fast propagating await; first failure aborts normal exit via `FailedTaskException` | Cancelled by Scope Shutdown; attaches reportable failure onto exiting failure |
-| **`Cancel and Discard`** | `strand.onScopeExitCancelAndDiscard()`, or implicitly via `cancel()` / `*CancellingAfter` expiry | Cancelled after `Await and Report` Strands; primary Outcome discarded (unexpected cleanup failures escalate as `UNDELIVERED_CANCELLATION_CLEANUP_FAILURE`) | Cancelled by Scope Shutdown; primary Outcome discarded (unexpected cleanup failures attached onto exiting failure) |
+| **`Cancel and Discard`** | `strand.onScopeExitCancelAndDiscard()`, `ScopeHandle.tryAsync`, or implicitly via `cancel()` / `*CancellingAfter` expiry | Cancelled after `Await and Report` Strands; primary Outcome discarded (unexpected cleanup failures escalate as `UNDELIVERED_CANCELLATION_CLEANUP_FAILURE`) | Cancelled by Scope Shutdown; primary Outcome discarded (unexpected cleanup failures attached onto exiting failure) |
 
 * **Explicit Policy Methods on `Strand<T>` (Event-First, Monotonic,
   *Open*-Only)**: Using the `onScopeExit*` prefix separates deferred policy
@@ -319,6 +327,12 @@ passed to `Strands.concurrent`, `Strands.async`, or `StrandGatherers`):
 | `Transform<I extends @Nullable Object, O extends @Nullable Object, X extends Throwable>` | `O apply(I input) throws X` | General throwing function for `StrandGatherers` and `Result` combinators. |
 | `EmitterTask<T extends @Nullable Object, X extends Throwable>` | `void run(Emitter<T> emitter) throws X, InterruptedException` | Backpressured element producer for `StrandStreams.fromEmitter`. |
 
+* **Standard-Library & Inter-Interface Adapters:** `Task.of(Runnable)` adapts a
+  non-null `Runnable` to `Task<@Nullable Void, RuntimeException>`,
+  `Task.of(Callable<? extends T>)` adapts a non-null `Callable` to
+  `Task<T, Exception>`, and `VoidTask.asTask()` adapts a `VoidTask<X>` to
+  `Task<@Nullable Void, X>`.
+
 ### 3.2 `Strand.State` & Core Early-Termination Failures (`[CORE-STRAND-1]`)
 
 `Strand.state()` returns one of **eight** public `Strand.State` enum constants.
@@ -331,7 +345,7 @@ and `true` for the five terminal states:
 | `RUNNING` | `false` | — | Actively executing or awaiting an external/composed computation. |
 | `CANCELLING` | `false` | — | Early termination initiated; unwinding cleanup before entering its promised specialized stop state. |
 | `SUCCEEDED` | `true` | **Succeeded** | Completed normally with `@Nullable T`. |
-| `FAILED` | `true` | **Failed** *(general)* | Task body, bridged `Future`, or Composition candidate threw **any** exception — including user-thrown `CancellationException`, `TimeoutException`, `InterruptedException`, `ScopeShutdownException`, or an externally cancelled `Future`. |
+| `FAILED` | `true` | **Failed** *(general)* | Computation failed with **any** exception — including user-thrown `CancellationException`, `TimeoutException`, `InterruptedException`, `ScopeShutdownException`, or an externally cancelled `Future`. |
 | `CANCELLED` | `true` | **Failed** *(specialized)* | Stopped early by Strands `cancel()` or `Cancel and Discard` — synthesized `CancellationException`. |
 | `TIMED_OUT` *(Timed Out)* | `true` | **Failed** *(specialized)* | Stopped early by a Strands deadline (`*CancellingAfter` or Gatherer `elementTimeout`) — synthesized `TimeoutException`. |
 | `SCOPE_SHUTDOWN` *(Scope Shutdown)* | `true` | **Failed** *(specialized)* | Stopped early by Owning Scope **Scope Shutdown** or pre-interrupted before first permit turn — synthesized unchecked `ScopeShutdownException`. |
@@ -359,7 +373,7 @@ public final class Strands {
       Strand<? extends T> strand);
 }
 
-public interface Strand<T extends @Nullable Object> {
+public sealed interface Strand<T extends @Nullable Object> {
   State state();
   void cancel();
   @CanIgnoreReturnValue Strand<T> onScopeExitAwaitAndReport();
@@ -441,12 +455,13 @@ primitives** and **Tier 2 explicit cancelling combinations**, and omits bare
 ### 4.2 Complete `Strand<T>` Outcome Access Matrix
 
 All `Duration` methods reject `null` (`NullPointerException`) and negative
-durations (`IllegalArgumentException`) before checking termination, and treat
-**`Duration.ZERO` as an immediate `0 ms` deadline/window** (never "infinite").
-Interrupting a waiting caller on any suspending wait always detaches cleanly
-without mutating the target Strand (beyond any deadline that already expired
-before interruption), clears the caller's interrupted status per standard Java
-convention, and throws `InterruptedException` (`[CORE-FAIL-2]`).
+durations (`IllegalArgumentException`) before checking Scope visibility
+(`IllegalStateException`) or termination, and treat **`Duration.ZERO` as an
+immediate `0 ms` deadline/window** (never "infinite"). Interrupting a waiting
+caller on any suspending wait always detaches cleanly without mutating the
+target Strand (beyond any deadline that already expired before interruption),
+clears the caller's interrupted status per standard Java convention, and throws
+`InterruptedException` (`[CORE-FAIL-2]`).
 
 | Method | Mutates Strand / Policy? | `SUCCEEDED` | `FAILED` / `CANCELLED` / `TIMED_OUT` / `SCOPE_SHUTDOWN` | Non-Terminal / Expiry | Marks Delivered? |
 | :--- | :---: | :--- | :--- | :--- | :---: |
@@ -455,6 +470,6 @@ convention, and throws `InterruptedException` (`[CORE-FAIL-2]`).
 | `T awaitCancellingAfter(Duration) throws InterruptedException` | On expiry (`Cancel and Discard` + `TIMED_OUT`) | `@Nullable T` | Throws `FailedTaskException` | Initiates `TIMED_OUT` (`CANCELLING`), then waits until Terminal & delivers | On delivery |
 | `Result<T> awaitResultCancellingAfter(Duration) throws InterruptedException` | On expiry (`Cancel and Discard` + `TIMED_OUT`) | `Result.Ok<T>` | `Result.Failed<T>` | Initiates `TIMED_OUT` (`CANCELLING`), then waits until Terminal & delivers | On delivery |
 | `Optional<Result<T>> observeResultNow()` *(no `InterruptedException`)* | No | `Optional.of(Ok)` | `Optional.of(Failed)` | `Optional.empty()` immediately (incl. `CANCELLING`) | Only when present |
-| `Optional<Result<T>> observeResultFor(Duration) throws InterruptedException` | No | `Optional.of(Ok)` | `Optional.of(Failed)` | Parks up to window (`ZERO` = immediate); returns `Optional.empty()` | Only when present |
-| `Optional<Result<T>> observeResultCancellingAfter(Duration) throws InterruptedException` | On expiry (`Cancel and Discard` + `TIMED_OUT`) | `Optional.of(Ok)` | `Optional.of(Failed)` | Checks interrupt even on `ZERO`; on expiry sets `Cancel and Discard`, initiates `TIMED_OUT` (`CANCELLING`), returns `Optional.empty()` immediately | Only when present |
+| `Optional<Result<T>> observeResultFor(Duration) throws InterruptedException` | No | `Optional.of(Ok)` | `Optional.of(Failed)` | Parks up to window (`ZERO` = immediate, no interrupt check); returns `Optional.empty()` | Only when present |
+| `Optional<Result<T>> observeResultCancellingAfter(Duration) throws InterruptedException` | On expiry (`Cancel and Discard` + `TIMED_OUT`) | `Optional.of(Ok)` | `Optional.of(Failed)` | Checks interrupt even on `ZERO`; on expiry sets `Cancel and Discard`, initiates `TIMED_OUT`, returns `Optional.empty()` without waiting for unwinding | Only when present |
 

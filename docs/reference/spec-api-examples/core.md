@@ -91,6 +91,12 @@ Strands.concurrent(() -> {
   // Upward access (reading a Child Scope's Strand from its parent) is rejected:
   assertThrows(IllegalStateException.class, () -> childRef.get().observeResultNow());
 
+  // Sibling access (reading another sibling Child Scope's Strand) is also rejected:
+  Strands.scope(() -> {
+    assertThrows(IllegalStateException.class, () -> childRef.get().observeResultNow());
+    return null;
+  });
+
   // Exact-Owning-Scope Policy assignment is rejected from a Child Scope:
   Strand<String> outerStrand = Strands.async(() -> "outer");
   Strands.scope(() -> {
@@ -289,13 +295,16 @@ Result<@Nullable Void> finalOutcome = unwinding.awaitResult(); // Joins until Te
 assert unwinding.state() == Strand.State.CANCELLED;
 assert unwinding.state().isTerminal();
 
-// 3. Multi-caller repeatability & first-trigger-wins:
+// 3. Multi-caller repeatability:
 Strand<Object> repeatable = Strands.async(Object::new);
 assert repeatable.await() == repeatable.await(); // Identical memoized reference.
 
+// 4. First early-termination trigger wins atomically while CANCELLING:
 Strand<String> timedOut = Strands.async(this::callBackend);
-timedOut.awaitResultCancellingAfter(Duration.ZERO);
-timedOut.cancel(); // Losing trigger: keeps TIMED_OUT (first trigger won).
+timedOut.observeResultCancellingAfter(Duration.ZERO); // Initiates TIMED_OUT (CANCELLING).
+timedOut.cancel(); // Losing trigger while CANCELLING: keeps TIMED_OUT.
+
+assert timedOut.awaitResult().failure() instanceof TimeoutException;
 assert timedOut.state() == Strand.State.TIMED_OUT;
 ```
 
