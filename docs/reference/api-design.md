@@ -473,3 +473,79 @@ clears the caller's interrupted status per standard Java convention, and throws
 | `Optional<Result<T>> observeResultFor(Duration) throws InterruptedException` | No | `Optional.of(Ok)` | `Optional.of(Failed)` | Parks up to window (`ZERO` = immediate, no interrupt check); returns `Optional.empty()` | Only when present |
 | `Optional<Result<T>> observeResultCancellingAfter(Duration) throws InterruptedException` | On expiry (`Cancel and Discard` + `TIMED_OUT`) | `Optional.of(Ok)` | `Optional.of(Failed)` | Checks interrupt even on `ZERO`; on expiry sets `Cancel and Discard`, initiates `TIMED_OUT`, returns `Optional.empty()` without waiting for unwinding | Only when present |
 
+---
+
+## 5. Failure Wrapping, `ScopeShutdownException`, `UndeliveredStrandOutcomeException` & Pure `Result<T>`
+
+### 5.1 `FailedTaskException`, `ScopeShutdownException` & `UndeliveredStrandOutcomeException`
+
+* **`FailedTaskException`** (`public final class ... extends RuntimeException`,
+  `[CORE-FAIL-1]`): Single-layer unchecked propagation wrapper thrown by
+  `await()`, `awaitCancellingAfter()`, `Result.get()`, Scope Normal-Exit Policy
+  Actions, and failing/interrupted streaming operations.
+  `FailedTaskException.wrap(Throwable)` returns an existing
+  `FailedTaskException` unchanged. At execution-capture, Top-Level
+  handle-delivery, suppression, and Unhandled Exception Handler escalation
+  boundaries, Strands idempotently strips outer `FailedTaskException` and
+  `ExecutionException` wrappers while preserving any wrapper-carried suppressed
+  exceptions (`[CORE-FAIL-1]` #2).
+* **`ScopeShutdownException`** (`public final class ... extends
+  RuntimeException`, `[CORE-STRAND-1]`, `[CORE-SCOPE-7]`): Synthesized unchecked
+  **Core Early-Termination Failure** for Strands stopped early by Owning Scope
+  **Scope Shutdown** and for Strands or Top-Level Scopes pre-interrupted before
+  their first permit turn, distinct from `CancellationException`,
+  `TimeoutException`, and JVM `InterruptedException`.
+* **`UndeliveredStrandOutcomeException`** (`public final class ... extends
+  RuntimeException`, `[CORE-SCOPE-4]` Part 2): Escalated once per normal Scope
+  exit to `[ENV-ERR-1]` (`UNDELIVERED_STRAND_OUTCOME`) whenever one or more
+  **Undelivered** `Unassigned` Strands remain after the Exit Barrier, with those
+  Strands' **Reportable Failure(s)** attached as suppressed exceptions.
+
+### 5.2 Pure `Result<T>` Sealed Union & Kotlin `Result` Alignment (`[CORE-FAIL-3]`)
+
+`Result<T extends @Nullable Object>` is a **pure, Scope-independent** immutable
+sealed union with two record implementations: `Result.Ok<T>(T value)`
+(`Result.ofValue(T)`) and `Result.Failed<T>(Throwable failure)`
+(`Result.ofFailure(Throwable)`). Because Strands Virtual Threads are uncolored,
+`Result<T>` embeds **zero** async/Scope-coupled methods — callers compose
+`Strands.async(...).awaitResultCancellingAfter(...)` or `Result.runCatching(...)`
+directly inside `flatMap` / `flatRecover` without spawning hidden Virtual
+Threads or coupling a value type to the current Scope.
+
+**Chaining vs. `get*` Terminal Unwrappers & `kotlin.Result` Alignment (Guiding
+Principle #3):** On `Result<T>`, chaining combinators always return
+`Result<...>` (using the `flat*` prefix whenever a callback returns a `Result`
+to incorporate: `map`/`flatMap` on success, `recover`/`flatRecover` and
+`throwIf` on failure, plus chainable `ifOk`/`ifFailed` taps), whereas terminal
+unwrappers returning `T` cluster under `get*` (`get`, `getOrDefault`,
+`getOrElse`, `getOrThrow`, plus `fold`). This mirrors `kotlin.Result` while
+addressing three gaps for Java Virtual Threads:
+
+1. `Result.runCatching(Task)` declares `throws InterruptedException` and
+   **never swallows `InterruptedException`**, preventing cooperative
+   cancellation from being silently captured as `Result.Failed`.
+2. Exposes symmetric **`flatMap`** and **`flatRecover`**.
+3. Supports typed `Class<E>` and `Predicate` failure filters on `recover`,
+   `flatRecover`, and `throwIf`, passing the caught exception (typed to `E` on
+   `Class<E>` overloads; use Java 22+ `_ -> ...` when ignoring it).
+
+**Callback Propagation & Null-Return Contract:** Combinator and tap callbacks
+(`map`, `flatMap`, `recover`, `flatRecover`, `throwIf`, `ifOk`, `ifFailed`,
+`getOrElse`, `getOrThrow`, `fold`) **propagate thrown exceptions directly**
+rather than silently capturing them into `Result.Failed` (compose
+`Result.runCatching(...)` inside `flatMap` or `flatRecover` to capture inline
+non-`InterruptedException` failures). `map` and `recover` accept `null` returns
+as `Result.Ok(null)`, whereas `flatMap`, `flatRecover`, `throwIf`, and
+`getOrThrow` reject `null` callback returns with `NullPointerException`. `ifOk`
+and `ifFailed` take non-throwing `Consumer` as lightweight taps per §1.2 #9.
+
+| Category | Method(s) | Return Type & Contract |
+| :--- | :--- | :--- |
+| **Factories** | `Result.ofValue(T)`, `Result.ofFailure(Throwable)`, `Result.runCatching(Task<T, ?>) throws InterruptedException` | Pure constructors (`ofValue`/`ofFailure`), plus `runCatching` executing `task.run()` inline and capturing non-`InterruptedException` failures into `Result.Failed`. |
+| **State & Direct Access** | `isOk()`, `isFailed()`, `value()`, `failure()` | `isOk()` is `true` on `Ok`; `isFailed()` (`!isOk()`) is `true` for all failed outcomes. `value()` throws `IllegalStateException(failure)` on `Failed`; `failure()` throws `IllegalStateException` on `Ok`. |
+| **Chainable Taps** | `@CanIgnoreReturnValue Result<T> ifOk(Consumer<? super T>)`<br>`@CanIgnoreReturnValue Result<T> ifFailed(Consumer<? super Throwable>)` | Invokes action when matching and returns `this` for fluent chaining. |
+| **Chaining: Success** | `Result<R> map(Transform<? super T, ? extends R, X>) throws X`<br>`Result<R> flatMap(Transform<? super T, ? extends Result<? extends R>, X>) throws X` | Transforms `Ok` (incorporating returned `Result` in `flatMap`) and preserves `Failed`. |
+| **Chaining: Failure Recovery** | `Result<T> recover(Transform<? super Throwable, ? extends T, X>) throws X`<br>`Result<T> recover(Class<E>, Transform<? super E, ? extends T, X>) throws X`<br>`Result<T> recover(Predicate<? super Throwable>, Transform<? super Throwable, ? extends T, X>) throws X`<br>`Result<T> flatRecover(...)` *(same 3 filter forms returning `? extends Result<? extends T>`)* | On matching failure, passes the caught exception (typed `E` for `Class<E>`, `Throwable` otherwise) to the recovery transform; `recover` wraps returned `T` into `Ok`, while `flatRecover` incorporates returned `Result`. Returns `this` on `Ok` or non-matching failure. |
+| **Chaining: Selective Rethrow** | `@CanIgnoreReturnValue Result<T> throwIf(Class<E>) throws E`<br>`@CanIgnoreReturnValue Result<T> throwIf(Class<E>, Function<? super E, ? extends X>) throws X`<br>`@CanIgnoreReturnValue Result<T> throwIf(Predicate<? super Throwable>, Function<? super Throwable, ? extends X>) throws X` | On matching failure, rethrows the matched `E` directly (1-arg) or throws the exception returned by the function (2-arg); returns `this` on `Ok` or non-matching failure. |
+| **Terminal Unwrappers (`get*` & `fold`)** | `T get()`<br>`T getOrDefault(T defaultValue)`<br>`T getOrElse(Transform<? super Throwable, ? extends T, X>) throws X`<br>`T getOrThrow(Function<? super Throwable, ? extends X>) throws X`<br>`R fold(Transform<? super T, ? extends R, X>, Transform<? super Throwable, ? extends R, Y>) throws X, Y` | Exit `Result<T>` directly to `T` (or `R`): `get()` throws `FailedTaskException.wrap(failure())`; `getOrDefault` / `getOrElse` return fallback `T`; `getOrThrow` throws translated `X`; `fold` collapses both branches into `R`. |
+

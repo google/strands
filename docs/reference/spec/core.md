@@ -773,3 +773,171 @@ before **Terminal**, following `[CORE-FAIL-2]` **Blocking Wait Protocol**:
     the waiting caller before Deadline expiry detaches cleanly without mutating
     the target Strand or its policy (`[CORE-FAIL-2]`).
 
+---
+
+## 5. Failure Model, Interruption & Outcomes (`[CORE-FAIL-*]`)
+
+### `[CORE-FAIL-1]` Causal Exception Fidelity (No Nested Wrapper Inflation)
+
+Strands distinguishes its **failure-propagation wrapper** (transporting failures
+across Strands wrapping boundaries) from **external execution wrappers** (used
+by bridged external handles) and prevents wrapper nesting across boundaries:
+
+1. **Single-Layer Wrapping at Strands Wrapping Boundaries**: Wrapping a failure
+   at a Strands wrapping boundary — cross-execution failure propagation (such as
+   **Propagating** Outcome Access per `[CORE-FAIL-3]` and companion-spec
+   cross-execution delivery) or waiter interruption at boundaries that cannot
+   raise raw interruption directly (such as `[CORE-SCOPE-4]` **Normal-Exit
+   Policy Actions**) — wraps a non-wrapper cause in **exactly one**
+   failure-propagation wrapper (reusing an existing one without nesting).
+2. **Idempotent Unwrap Normalization**: At every execution-capture,
+   handle-delivery, suppression, or escalation boundary — Strand Outcome capture
+   (`[CORE-STRAND-1..3]`), suppressed exception attachment (`[CORE-FAIL-4]` #1),
+   Top-Level Scope External Completion Handle delivery (`[CORE-SCOPE-7]`), and
+   **Unhandled Exception Handler** escalation (`[CORE-FAIL-4]` #3) — Strands
+   iteratively and cycle-safely strips outer failure-propagation and external
+   execution wrappers with non-null causes, transferring any suppressed
+   exceptions carried on a stripped wrapper onto the unwrapped cause via
+   `[CORE-FAIL-4]` #1 (deduplicated and cycle-safe) while preserving the
+   application exception's own cause chain. *(Failure-propagation wrappers
+   therefore surface only on direct synchronous throws at Strands wrapping
+   boundaries and enclosing Scope exits per items 1 and 3 — never persisted
+   inside a Strand's memoized Outcome, Top-Level External Completion Handle,
+   suppressed list, or Unhandled Exception Handler escalation.)*
+3. **Scope Exit Propagation**: Every Scope propagates its exit failure
+   (`[CORE-SCOPE-4]`) as-is — directly thrown exceptions remain unwrapped, while
+   failures from **Propagating** Outcome Access or **Normal-Exit Policy
+   Actions** carry item 1's single-layer failure-propagation wrapper (normalized
+   at the Top-Level Scope External Completion Handle boundary per item 2).
+
+### `[CORE-FAIL-2]` Cooperative Interruption & Blocking Wait Protocol
+
+**Early-Terminating Control Actions** and **Scope Shutdown** signal active work
+through cooperative JVM thread interruption:
+
+* **Blocking Wait Protocol**: Every blocking **Outcome Access** operation
+  (**Await**, **Deadline Await**, **Observe**, and **Deadline Observe**)
+  executes in three steps:
+  1. Validate required arguments (§1.4) and non-negative duration bounds
+     (`< 0` rejected) before `[CORE-SCOPE-1]` visibility, and all of these
+     before inspecting termination.
+  2. Non-mutating fast paths (already **Terminal**, or `0`-duration non-mutating
+     **Observe**) complete immediately without suspending or checking caller
+     interruption. For **Deadline Observe** (and **Deadline Await** composing it
+     per `[CORE-STRAND-4]`) with a `0` **Deadline** on a **Non-Terminal**
+     Strand, Strands checks caller interruption before initiating *Timed Out*
+     (if already interrupted, detaching cleanly per step 3 without mutating the
+     target Strand or its policy).
+  3. If the calling Virtual Thread enters a suspending wait already interrupted
+     or is interrupted while parked, it detaches without mutating the target
+     Strand (beyond any Deadline already expired before interruption) or marking
+     its Outcome **Delivered**, clears its interrupted condition, and raises
+     interruption directly — or restores its interrupted condition when wrapping
+     interruption at boundaries that cannot raise raw interruption
+     (`[CORE-FAIL-1]` #1).
+* **Managed Execution Interruption vs. Normal Return**: Throwing an
+  `InterruptedException` from a Strand body restores the Virtual Thread's
+  interrupted condition and enters *Failed* with that cause (unless
+  *Cancelling*, in which case unwinding follows `[CORE-FAIL-4]` and enters the
+  promised **Terminal** stop state per `[CORE-STRAND-1]`). Normal return of a
+  Strand body and completion of its implicit Child Scope (`[CORE-STRAND-2]`)
+  while *Running* transitions to *Succeeded* even if the interrupted condition
+  remains set.
+* **Strand vs. Waiter Interruption**: A non-interrupted caller accessing a
+  Strand **Terminal** in *Scope Shutdown* (or *Failed* with an
+  `InterruptedException`) receives that Strand's **Failed** Outcome via
+  `[CORE-FAIL-3]`, distinct from waiter interruption under the Blocking Wait
+  Protocol above.
+
+### `[CORE-FAIL-3]` Propagating vs. Containerized Outcome Access
+
+**Outcome Access** delivers a Strand's memoized binary **Outcome** (ordered per
+`[CORE-EXEC-3]` #4) in one of two delivery modes:
+
+* **Propagating Outcome Access**: Directly returns the Strand's **Succeeded**
+  value (including null or void), or raises its **Failed** Outcome (*Failed*,
+  *Cancelled*, *Timed Out*, or *Scope Shutdown*) wrapped in a single
+  failure-propagation wrapper (`[CORE-FAIL-1]`).
+* **Containerized Outcome Access**: Wraps the Strand's **Outcome** in an
+  inspectable container — a mutually exclusive binary union of **Succeeded**
+  (carrying the value, including null or void) and **Failed** (carrying the
+  unwrapped failure cause per `[CORE-FAIL-1]`, covering *Failed*, *Cancelled*,
+  *Timed Out*, and *Scope Shutdown*) — allowing callers to inspect, transform,
+  or recover from the Outcome prior to consumption without throwing the Strand's
+  failure on access *(waiter interruption still follows `[CORE-FAIL-2]`)*.
+
+### `[CORE-FAIL-4]` Secondary, Unwinding Cleanup & Hidden Exceptions
+
+Once a Strand becomes **Terminal** (`[CORE-STRAND-1]`), its state and memoized
+**Outcome** reference are permanently fixed (the Strand's own execution never
+mutates them after **Terminal**, though standard suppressed-exception attachment
+may still mutate a re-propagated or rethrown exception instance — for example,
+when transferring suppressed exceptions during `[CORE-FAIL-1]` #2 unwrap
+normalization). Secondary and unwinding cleanup exceptions are attached *before*
+a Strand enters **Terminal** or *before* a failure exits an enclosing Scope
+(`[CORE-SCOPE-4]` Post-Barrier Outcome Disposition):
+
+* **Reportable Failure(s) of a Terminal Strand**: Used uniformly by
+  `[CORE-SCOPE-4]` Post-Barrier Outcome Disposition for **Undelivered** Strands
+  (under `[CORE-SCOPE-3]` monotonic policy and Implicit Scope-Exit Opt-Out,
+  *Cancelled* and *Timed Out* occur strictly under `Cancel and Discard`):
+  * *Failed* under **`Unassigned`** or **`Await and Report`** → the Strand's
+    unwrapped primary cause;
+  * *Cancelled*, *Timed Out*, or *Scope Shutdown* (under any policy) → any
+    non-interruption unwinding or cancellation cleanup failure(s) suppressed on
+    its stop cause (excluding bare *Cancelled*, *Timed Out*, or *Scope Shutdown*
+    causes themselves);
+  * *Succeeded*, or *Failed* under **`Cancel and Discard`** → none.
+
+Secondary, unwinding, and hidden failures follow three dispositions:
+
+1. **Before Terminal or Enclosing Scope Exit — Attached as Suppressed**:
+   Whenever a primary exception or promised stop cause exists (before a Strand
+   reaches **Terminal** or before a failure exits an enclosing Scope), any
+   additional non-absorbed (item 2) secondary, unwinding, cleanup, rollback, or
+   wrapper-transferred failure is normalized per `[CORE-FAIL-1]` #2 and attached
+   as a suppressed exception onto that primary exception or stop cause —
+   deduplicated by identity (never attaching an exception to itself or repeating
+   an already-attached instance) and cycle-safe — preserving the primary
+   exception or promised stop state and top-level stop cause. This covers
+   *Cancelling* and pre-interrupted unwinding or cleanup failures across stages
+   1–4 (including `[CORE-STRAND-3]` upstream cancellation forwarding and
+   `[ENV-CTX-1]` context discard/restoration), exceptional Scope exit and
+   aggregated **Undelivered Strand Outcome** escalations (`[CORE-SCOPE-4]`),
+   wrapper-unwrap suppressed transfer (`[CORE-FAIL-1]` #2), synchronous launch
+   rollback, and companion-specification failure aggregation.
+2. **While Cancelling — Expected Cooperative Interruption (Absorbed)**: When a
+   *Cancelling* Strand, a Top-Level Scope whose own External Completion Handle
+   was already resolved by direct external cancellation or pre-interrupted at
+   `[CORE-EXEC-6]` #1 (`[CORE-SCOPE-7]`), or an **Outcome-Less Managed
+   Execution** interrupted by Scope Shutdown unwinds with an
+   `InterruptedException` (directly or after `[CORE-FAIL-1]` #2 unwrap
+   normalization), that exception is absorbed (restoring the thread's
+   interrupted condition), while suppressed entries carried on it (including any
+   transferred during unwrap normalization) are normalized per `[CORE-FAIL-1]`
+   #2 and traversed recursively and cycle-safely — absorbing nested
+   `InterruptedException`s while routing all non-interruption suppressed
+   failures to items 1 and 3.
+3. **Hidden Errors Without a Receiver — Escalated to Unhandled Exception
+   Handler**: Four escalation categories preserve any **Terminal** Outcome or
+   normal Scope return value and escalate unwrapped exceptions (`[CORE-FAIL-1]`
+   #2) to the Execution Tree's **Unhandled Exception Handler** (`[ENV-ERR-1]`)
+   without bypassing `[CORE-SCOPE-2]` Scope exit joins:
+   * **Undelivered Cancellation Cleanup Failure**: Unexpected non-interruption
+     unwinding, cancellation-forwarding, or Logical Context install,
+     restoration, or discard/release failures with neither an Outcome receiver
+     nor an exiting Scope failure to attach to — such as **Undelivered**
+     `Cancel and Discard` Strands at normal Scope close (`[CORE-SCOPE-4]`),
+     externally cancelled Top-Level Scopes (`[CORE-SCOPE-7]`), and abandoned or
+     closed companion-specification scoped resources.
+   * **Companion Attachment Close Failure**: Exceptions thrown when closing a
+     tree-owned **Companion Attachment** (`[INTEROP-SPI-ATTACH-1]`).
+   * **Undelivered Strand Outcome**: Aggregated normal-exit escalation when one
+     or more **Undelivered** `Unassigned` Strands remain at `[CORE-SCOPE-4]`
+     Post-Barrier Outcome Disposition.
+   * **Unhandled Continuation Slice Failure**: All non-absorbed exceptions
+     escaping **Outcome-Less Managed Execution** (§1.2, `[INTEROP-SPI-SCOPE-1]`,
+     including Stage 2 Logical Context install, Stage 4 restoration, and
+     unwinding cleanup failures).
+
+   *(Passive Environment hooks per `[ENV-HOOK-1]` obey Passive Hook Isolation.)*

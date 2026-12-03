@@ -392,3 +392,162 @@ Optional<Result<Config>> quick = shielded.observeResultCancellingAfter(Duration.
 Config config = sharedConfig.await();
 ```
 
+---
+
+## 4. Failure Wrapping, Interruption & `Result<T>` (`[CORE-FAIL-*]`)
+
+### `[CORE-FAIL-1]` Single-Layer `FailedTaskException` Wrapping & Unwrap Normalization
+
+```java
+Strand<String> inner = Strands.async(() -> {
+  throw new IOException("disk full");
+});
+Strand<String> outer = Strands.async(() -> inner.await()); // Throws FailedTaskException(IOException)
+
+// Boundary unwrap prevents FailedTaskException(FailedTaskException(IOException)):
+Result<String> outerResult = outer.awaitResult();
+assert outerResult.failure() instanceof IOException; // Unwrapped directly.
+
+try {
+  outer.await();
+} catch (FailedTaskException e) {
+  assert e.getCause() instanceof IOException; // Exactly one wrapper layer.
+}
+```
+
+### `[CORE-FAIL-2]` Cooperative Interruption, Waiter Detachment & Fast Paths
+
+```java
+// 1. Waiter interruption detaches cleanly without mutating the target Strand:
+Strand<String> target = Strands.async(this::fetchTargetData);
+
+Strand<@Nullable Void> waiter = Strands.async(() -> {
+  try {
+    target.await(); // Parked waiter
+  } catch (InterruptedException e) {
+    // Waiter detached cleanly; target was NOT cancelled.
+    throw e;
+  }
+  return null;
+});
+
+// Assume 'waiter' is parked inside target.await() when cancelled:
+waiter.cancel();
+waiter.awaitResult();
+assert waiter.state() == Strand.State.CANCELLED;
+assert target.await() != null; // Target survived untouched.
+
+// 2. Running Strand throwing InterruptedException directly enters State.FAILED
+//    preserving that exact instance (not State.CANCELLED or State.SCOPE_SHUTDOWN):
+Strand<String> directInterrupt = Strands.async(() -> {
+  throw new InterruptedException("explicit-ie");
+});
+Result<String> ieRes = directInterrupt.awaitResult();
+assert directInterrupt.state() == Strand.State.FAILED;
+assert "explicit-ie".equals(ieRes.failure().getMessage());
+
+// 3. Pre-interrupted caller: non-mutating fast paths (observeResultNow, already-
+//    Terminal await) succeed without checking interrupt, whereas mutating
+//    observeResultCancellingAfter(Duration.ZERO) checks interrupt BEFORE timing out:
+Thread.currentThread().interrupt();
+try {
+  assert directInterrupt.observeResultNow().isPresent(); // Already Terminal: succeeds.
+  assert directInterrupt.awaitResult().isFailed();       // Already Terminal: skips interrupt check.
+
+  Strand<String> running = Strands.async(this::fetchTargetData);
+  assertThrows(InterruptedException.class,
+      () -> running.observeResultCancellingAfter(Duration.ZERO));
+  assert !Thread.currentThread().isInterrupted(); // Flag cleared on throw; 'running' NOT timed out.
+  running.cancel();
+} finally {
+  Thread.interrupted();
+}
+```
+
+### `[CORE-FAIL-3]` Containerized Pure `Result<T>` Combinators, `runCatching` & `get*` Terminals
+
+```java
+// Result.runCatching captures failures into Result.Failed while NEVER swallowing
+// InterruptedException (propagating cancellation directly):
+Result<String> local = Result.runCatching(() -> parsePayload(rawBytes));
+String recovered = local
+    .ifOk(v -> recordSuccess(v))
+    .recover(IllegalArgumentException.class, _ -> "fallback-parsed")
+    .fold(v -> v, e -> "failed:" + e.getMessage());
+
+Result<String> primary = Strands.async(this::fetchPrimary)
+    .awaitResultCancellingAfter(Duration.ofMillis(50));
+
+// Pure Result<T> chaining (ifFailed / throwIf / flatRecover / flatMap) + get* terminal:
+String finalValue = primary
+    .ifFailed(e -> logPrimaryFailure(e))
+    .throwIf(IllegalArgumentException.class) // 1-arg: rethrows matched type directly
+    .throwIf(SecurityException.class, e -> new IllegalStateException("auth failed", e))
+    .flatRecover(
+        TimeoutException.class,
+        _ -> Strands.async(this::fetchFallback).awaitResultCancellingAfter(Duration.ofMillis(50)))
+    .flatMap(v -> Strands.async(() -> enrich(v)).awaitResultCancellingAfter(Duration.ofMillis(30)))
+    .getOrElse(e -> "fallback:" + e.getClass().getSimpleName());
+
+// Direct factory construction & custom exception translation via getOrThrow:
+Result<String> syntheticFailure = Result.ofFailure(new IOException("unavailable"));
+assertThrows(
+    IllegalStateException.class,
+    () -> syntheticFailure.getOrThrow(e -> new IllegalStateException("fetch failed", e)));
+```
+
+### `[CORE-FAIL-4]` Absorbed `InterruptedException` vs. Suppressed Cleanup Failures While `CANCELLING`
+
+```java
+// While a Strand is CANCELLING, expected InterruptedException is absorbed, while
+// unexpected non-interruption cleanup failures (such as a throwing close()
+// suppressed onto InterruptedException) attach via addSuppressed onto the locked
+// stop cause (preserving State.CANCELLED):
+Strand<String> cancelling = Strands.async(() -> {
+  try (AutoCloseable _ = () -> { throw new IllegalStateException("close-bug"); }) {
+    return awaitBackendStream(); // Throws InterruptedException when cancelled (absorbed)
+  }
+});
+// Assume 'cancelling' is running inside its try-block when cancelled:
+cancelling.cancel();
+Result<String> r = cancelling.awaitResult();
+assert cancelling.state() == Strand.State.CANCELLED;
+assert r.failure() instanceof CancellationException;
+assert r.failure().getSuppressed()[0] instanceof IllegalStateException;
+```
+
+---
+
+## Behaviors Intentionally Not Illustrated With Code
+
+The following normative rules in [`spec/core.md`](../spec/core.md) are runtime-internal,
+JVM/GC-dependent, or timing-sensitive, and are intentionally verified via
+conformance tests rather than inline user-facing code snippets:
+
+* **`[CORE-EXEC-1]` Fail-closed scheduler rejection & non-starving deadlines:**
+  Rejecting root launches when custom Virtual Thread scheduling is unavailable
+  (unless explicitly overridden via the unsafe-parallel system property), and
+  firing off-permit deadline timers even under compute-bound loops.
+* **`[CORE-EXEC-2]` Carrier-pinning self-deadlock:** Blocking while pinning the
+  carrier thread prevents the Single-Execution Permit from yielding (noted
+  inline above).
+* **`[CORE-EXEC-3]` #1, #3 Memory visibility (*happens-before*):** Low-level
+  cross-thread visibility edges across Scope Entry and Execution Entry.
+* **`[CORE-EXEC-5]` Non-deterministic Virtual Thread scheduling order:**
+  Concurrent Strands are not guaranteed to execute in launch order (flagged in
+  the anti-pattern comment above).
+* **`[CORE-EXEC-6]` Full 5-stage Managed Execution VT envelope choreography:**
+  Exact ordering of pre-cancel check (`discard`), Logical Context install,
+  body + Scope Exit Join, unconditional context restore, and **Terminal** /
+  *Terminated* publication (individual observables are illustrated across
+  `core.md` and `environment.md`).
+* **`[CORE-SCOPE-2]` Bounded Runtime Retention:** Releasing runtime tracking
+  references to Terminal Strands with no remaining Scope-exit obligation
+  (Delivered, `Await and Report` in *Succeeded* excluding undelivered
+  `[CORE-STRAND-5]` cancellation shields whose target still has a Scope-exit
+  obligation when settled, or `Cancel and Discard` with no Reportable
+  Failure(s) per `[CORE-FAIL-4]`) before Scope close, and to completed
+  Top-Level Scopes before Execution Tree termination.
+* **`[CORE-SCOPE-4]` Part 1 #3 Uninterruptible Exit Join interrupt deferral:**
+  Deferring and restoring an external caller's thread interrupt across
+  uninterruptible Scope Exit Join until all child Strands settle.
