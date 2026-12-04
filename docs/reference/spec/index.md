@@ -14,9 +14,9 @@ and conformance tests.
 | :--- | :--- | :--- |
 | [**Core Specification**](core.md) | `[CORE-EXEC-*]`, `[CORE-SCOPE-*]`, `[CORE-STRAND-*]`, `[CORE-FAIL-*]` | Execution trees, single-execution permit, structured scopes, strand lifecycle, deadlines, cancellation, and failure/outcome semantics. |
 | **Multi-Strand Composition Specification** (`composition.md`) | `[COMP-*]` | *(planned)* |
-| **Environment, Logical Context & Observability Specification** (`environment.md`) | `[ENV-*]` | *(planned)* |
-| **Cross-Runtime Interoperability SPI Specification** (`interop-spi.md`) | `[INTEROP-SPI-*]` | *(planned)* |
-| **Streaming & Gatherers Specification** (`streams.md`) | `[STREAM-*]` | *(planned)* |
+| [**Environment, Logical Context & Observability Specification**](environment.md) | `[ENV-HOOK-*]`, `[ENV-DEFAULT-*]`, `[ENV-CTX-*]`, `[ENV-OBS-*]`, `[ENV-ERR-*]`, `[ENV-SCHED-*]` | Environment discovery, overlays, logical context propagation, lifecycle observability, unhandled-error escalation, and backing executors. |
+| [**Cross-Runtime Interoperability SPI Specification**](interop-spi.md) | `[INTEROP-SPI-SCOPE-*]`, `[INTEROP-SPI-PAIRED-*]`, `[INTEROP-SPI-ATTACH-*]`, `[INTEROP-SPI-TOPLEVEL-*]`, `[INTEROP-SPI-DISCOVERY-*]` | Low-level SPI for bridging external runtimes into scopes, execution trees, companion attachments, and ambient tree discovery. |
+| [**Streaming & Gatherers Specification**](streams.md) | `[STREAM-RULES-*]`, `[STREAM-EMIT-*]`, `[STREAM-ORDER-*]`, `[STREAM-GATHER-*]` | Emitted streams with backpressure, completion-order streams, and concurrent stream gatherers. |
 | **Testing Specification** (`testing.md`) | `[TEST-RULE-*]` | *(planned)* |
 
 *(Planned companion ecosystem adapter specifications — such as Kotlin Coroutines
@@ -30,10 +30,12 @@ Illustrative Java API examples anchored to the `[ID]` invariants above live in
 remain the sole normative authority):
 
 * [**Core API Examples**](../spec-api-examples/core.md) (`[CORE-*]`)
-* **Environment, Context & Observability Examples**
-  (`environment.md`, *planned*)
-* **Cross-Runtime Interop SPI Examples** (`interop-spi.md`, *planned*)
-* **Streaming & Gatherers Examples** (`streams.md`, *planned*)
+* [**Environment, Context & Observability Examples**](../spec-api-examples/environment.md)
+  (`[ENV-*]`)
+* [**Cross-Runtime Interop SPI Examples**](../spec-api-examples/interop-spi.md)
+  (`[INTEROP-SPI-*]`)
+* [**Streaming & Gatherers Examples**](../spec-api-examples/streams.md)
+  (`[STREAM-*]`)
 * **Multi-Strand Composition Examples** (`composition.md`, *planned*)
 * **Testing Harness Examples** (`testing.md`, *planned*)
 
