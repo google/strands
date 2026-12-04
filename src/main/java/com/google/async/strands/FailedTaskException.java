@@ -16,8 +16,12 @@
 
 package com.google.async.strands;
 
+import static java.util.Objects.requireNonNull;
+
 /**
- * Exception thrown by {@link Strand#await()} when the outcome is an exception rather than a result.
+ * Exception thrown by propagating Strands boundaries (such as {@link Strand#await()}, {@link
+ * Result#get()}, and scope normal-exit policy actions) when an outcome is a failure rather than a
+ * value.
  */
 public final class FailedTaskException extends RuntimeException {
   /**
@@ -25,6 +29,7 @@ public final class FailedTaskException extends RuntimeException {
    * FailedTaskException}.
    */
   public static FailedTaskException wrap(Throwable cause) {
+    requireNonNull(cause);
     if (cause instanceof FailedTaskException x) {
       return x;
     }
@@ -32,6 +37,6 @@ public final class FailedTaskException extends RuntimeException {
   }
 
   public FailedTaskException(Throwable cause) {
-    super(cause);
+    super(requireNonNull(cause));
   }
 }

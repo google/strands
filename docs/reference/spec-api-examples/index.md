@@ -12,11 +12,11 @@
 | Examples | Invariant Prefixes | Normative Spec |
 | :--- | :--- | :--- |
 | [**Core API Examples**](core.md) | `[CORE-*]` | [`spec/core.md`](../spec/core.md) |
-| **Environment, Context & Observability Examples** (`environment.md`) | `[ENV-*]` | `spec/environment.md` *(planned)* |
-| **Cross-Runtime Interop SPI Examples** (`interop-spi.md`) | `[INTEROP-SPI-*]` | `spec/interop-spi.md` *(planned)* |
-| **Streaming & Gatherers Examples** (`streams.md`) | `[STREAM-*]` | `spec/streams.md` *(planned)* |
-| **Multi-Strand Composition Examples** (`composition.md`) | `[COMP-*]` | `spec/composition.md` *(planned)* |
-| **Testing Harness Examples** (`testing.md`) | `[TEST-RULE-*]` | `spec/testing.md` *(planned)* |
+| [**Environment, Context & Observability Examples**](environment.md) | `[ENV-*]` | [`spec/environment.md`](../spec/environment.md) |
+| [**Cross-Runtime Interop SPI Examples**](interop-spi.md) | `[INTEROP-SPI-*]` | [`spec/interop-spi.md`](../spec/interop-spi.md) |
+| [**Streaming & Gatherers Examples**](streams.md) | `[STREAM-*]` | [`spec/streams.md`](../spec/streams.md) |
+| [**Multi-Strand Composition Examples**](composition.md) | `[COMP-*]` | [`spec/composition.md`](../spec/composition.md) |
+| [**Testing Harness Examples**](testing.md) | `[TEST-RULE-*]` | [`spec/testing.md`](../spec/testing.md) |
 
 ## Related Documentation
 
