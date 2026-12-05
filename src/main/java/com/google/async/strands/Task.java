@@ -16,6 +16,8 @@
 
 package com.google.async.strands;
 
+import static java.util.Objects.requireNonNull;
+
 import java.util.concurrent.Callable;
 import org.jspecify.annotations.Nullable;
 
@@ -33,7 +35,8 @@ public interface Task<T extends @Nullable Object, X extends Throwable> {
   T run() throws X;
 
   /** Returns a {@link Task} that runs the given {@link Runnable} and returns {@code null}. */
-  static Task<Void, RuntimeException> of(Runnable runnable) {
+  static Task<@Nullable Void, RuntimeException> of(Runnable runnable) {
+    requireNonNull(runnable, "runnable");
     return () -> {
       runnable.run();
       return null;
@@ -41,7 +44,8 @@ public interface Task<T extends @Nullable Object, X extends Throwable> {
   }
 
   /** Returns a {@link Task} that runs the given {@link Callable} and returns its result. */
-  static <T extends @Nullable Object> Task<T, Exception> of(Callable<T> callable) {
+  static <T extends @Nullable Object> Task<T, Exception> of(Callable<? extends T> callable) {
+    requireNonNull(callable, "callable");
     return callable::call;
   }
 }
