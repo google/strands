@@ -18,6 +18,7 @@ package com.google.async.strands;
 
 import static com.google.common.base.StandardSystemProperty.JAVA_VERSION;
 import static com.google.common.base.Throwables.throwIfUnchecked;
+import static java.util.Objects.requireNonNull;
 
 import com.google.common.flogger.GoogleLogger;
 import java.lang.invoke.MethodHandle;
@@ -27,7 +28,6 @@ import java.lang.reflect.Constructor;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.ThreadFactory;
-import java.util.function.Supplier;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -39,9 +39,9 @@ import org.jspecify.annotations.Nullable;
  * is fixed, users will need to either provide a JVM argument (see below) or explicitly opt out of
  * the custom scheduler which entirely disables the single-execution guarantee.
  *
- * <p>By default, Strands enforces a single-execution guarantee (where all task virtual threads in a
- * scope share a sequential carrier executor) to ensure data-race freedom across sibling strands. On
- * standard OpenJDK, this requires the JVM argument:
+ * <p>By default, Strands enforces a single-execution guarantee (where all task virtual threads in
+ * an execution tree share a sequential carrier executor) to ensure data-race freedom across sibling
+ * strands. On standard OpenJDK, this requires the JVM argument:
  *
  * <pre>{@code
  * --add-opens java.base/java.lang=ALL-UNNAMED
@@ -70,8 +70,10 @@ final class VirtualThreadSupport {
   static final String ALLOW_UNSAFE_CONCURRENT_EXECUTION_PROPERTY =
       "com.google.async.strands.allowUnsafeConcurrentExecution";
 
+  static final boolean ALLOW_UNSAFE =
+      Boolean.getBoolean(ALLOW_UNSAFE_CONCURRENT_EXECUTION_PROPERTY);
+
   private static final Factory FACTORY;
-  private static final Supplier<Executor> TASK_EXECUTOR;
 
   /**
    * Returns whether {@code java.base/java.lang} is open to the Strands module for deep reflection.
@@ -81,8 +83,7 @@ final class VirtualThreadSupport {
   }
 
   static {
-    boolean allowUnsafe = Boolean.getBoolean(ALLOW_UNSAFE_CONCURRENT_EXECUTION_PROPERTY);
-    if (allowUnsafe) {
+    if (ALLOW_UNSAFE) {
 
       logger.atWarning().log(
           """
@@ -95,28 +96,51 @@ final class VirtualThreadSupport {
           """,
           ALLOW_UNSAFE_CONCURRENT_EXECUTION_PROPERTY);
     }
-    FACTORY = allowUnsafe ? new UnsafeFactory() : ReflectionFactory.create();
-    TASK_EXECUTOR =
-        allowUnsafe
-            ? () -> Runnable::run // Unused by the UnsafeFactory.
-            : () -> new SequentialExecutor(ForkJoinPool.commonPool());
+    FACTORY = ALLOW_UNSAFE ? new UnsafeFactory() : ReflectionFactory.create();
+  }
+
+  /**
+   * Validates custom backing executor preconditions and returns a new {@link SequentialExecutor}.
+   *
+   * @throws IllegalStateException if a custom backing executor is supplied while unsafe concurrent
+   *     execution is enabled
+   */
+  static SequentialExecutor createTaskScheduler(@Nullable Executor customBackingExecutor) {
+    if (customBackingExecutor != null && ALLOW_UNSAFE) {
+      throw new IllegalStateException(
+          String.format(
+              "Custom Environment.backingExecutor() cannot be used when '%s' is enabled.",
+              ALLOW_UNSAFE_CONCURRENT_EXECUTION_PROPERTY));
+    }
+    return new SequentialExecutor(
+        customBackingExecutor != null ? customBackingExecutor : ForkJoinPool.commonPool());
+  }
+
+  /** Returns the scheduler {@link Executor} for framework internal virtual threads. */
+  static Executor frameworkScheduler() {
+    return ForkJoinPool.commonPool();
   }
 
   /**
    * Returns a {@link ThreadFactory} that can be used to create virtual threads that execute tasks
-   * for Strands.
+   * for Strands using the given custom scheduler {@link Executor}.
    */
-  static final ThreadFactory taskThreadFactory() {
-    return FACTORY.create(TASK_EXECUTOR.get()).name("Strands-Task-Virtual-", 1L).factory();
+  static ThreadFactory taskThreadFactory(Executor scheduler) {
+    return FACTORY
+        .create(requireNonNull(scheduler, "scheduler"))
+        .inheritInheritableThreadLocals(false)
+        .name("Strands-Task-Virtual-", 1L)
+        .factory();
   }
 
   /**
    * Returns a {@link ThreadFactory} that can be used to create virtual threads that execute
    * internal support tasks for Strands.
    */
-  static final ThreadFactory frameworkThreadFactory() {
+  static ThreadFactory frameworkThreadFactory() {
     return FACTORY
-        .create(ForkJoinPool.commonPool())
+        .create(frameworkScheduler())
+        .inheritInheritableThreadLocals(false)
         .name("Strands-Framework-Virtual-", 1L)
         .factory();
   }
@@ -192,7 +216,7 @@ final class VirtualThreadSupport {
   }
 
   /**
-   * A {@link Factory} that uses reflection to create a {@link Thread.Builder.OfVirtual} with the a
+   * A {@link Factory} that uses reflection to create a {@link Thread.Builder.OfVirtual} with a
    * custom scheduler.
    */
   static final class ReflectionFactory implements Factory {

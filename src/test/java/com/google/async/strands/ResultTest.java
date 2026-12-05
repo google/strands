@@ -25,6 +25,7 @@ import java.io.IOException;
 import java.sql.SQLException;
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
@@ -239,7 +240,8 @@ public final class ResultTest {
 
   @Test
   public void runCatching_normalizesSuppressedWrappersAndPreventsCycles() throws Exception {
-    // 1. try-with-resources: FTE(primary) suppressing FTE(cleanup) unwraps cleanup too.
+    // 1. try-with-resources: FTE(primary) suppressing FTE(cleanup) unwraps cleanup and transfers
+    //    wrapper-carried cleanupExtra flat onto primary without mutating cleanup.
     IOException primary = new IOException("primary");
     IOException cleanup = new IOException("cleanup");
     IllegalStateException cleanupExtra = new IllegalStateException("cleanup-extra");
@@ -253,8 +255,8 @@ public final class ResultTest {
           throw ftePrimary;
         });
     assertThat(twr.failure()).isSameInstanceAs(primary);
-    assertThat(primary.getSuppressed()).asList().containsExactly(cleanup);
-    assertThat(cleanup.getSuppressed()).asList().containsExactly(cleanupExtra);
+    assertThat(primary.getSuppressed()).asList().containsExactly(cleanup, cleanupExtra).inOrder();
+    assertThat(cleanup.getSuppressed()).isEmpty();
 
     // 2. Same underlying failure wrapped twice: FTE(same) suppressing FTE(same, suppressed=[extra])
     //    avoids self-wrapping cycle while transferring extra onto same.
@@ -302,7 +304,8 @@ public final class ResultTest {
     assertThat(ioA.getSuppressed()).asList().containsExactly(ioB);
     assertThat(ioB.getSuppressed()).isEmpty();
 
-    // 5. Shared diamond suppressed wrapper resolves to its unwrapped cause on both paths.
+    // 5. Shared diamond suppressed wrapper resolves to its unwrapped causes flat on the root
+    //    without mutating intermediate exceptions.
     IOException diamondRoot = new IOException("diamond-root");
     IOException branchCause = new IOException("branch");
     IOException leafCause = new IOException("leaf");
@@ -322,7 +325,7 @@ public final class ResultTest {
         .asList()
         .containsExactly(branchCause, leafCause)
         .inOrder();
-    assertThat(branchCause.getSuppressed()).asList().containsExactly(leafCause);
+    assertThat(branchCause.getSuppressed()).isEmpty();
 
     // 6. Suppressed wrapper whose cause chain enters an in-progress stripped wrapper resolves to
     //    the underlying cause without leaking the stripped wrapper or dropping its suppressed.
@@ -341,7 +344,7 @@ public final class ResultTest {
     assertThat(inProgRoot.getSuppressed()).asList().containsExactly(inProgCleanup);
 
     // 7. Distinct wrappers around mutually suppressing underlying causes avoid ioA <-> ioB cycle
-    //    while preserving suppressed entries on the inner duplicate wrapper.
+    //    while preserving suppressed entries on the inner duplicate wrapper flat on the root.
     IOException distinctA = new IOException("distinct-a");
     IOException distinctB = new IOException("distinct-b");
     IllegalStateException distinctExtra = new IllegalStateException("distinct-extra");
@@ -359,7 +362,7 @@ public final class ResultTest {
     assertThat(distinctResult.failure()).isSameInstanceAs(distinctA);
     assertThat(distinctA.getSuppressed())
         .asList()
-        .containsExactly(distinctExtra, distinctB)
+        .containsExactly(distinctB, distinctExtra)
         .inOrder();
     assertThat(distinctB.getSuppressed()).isEmpty();
 
@@ -395,8 +398,8 @@ public final class ResultTest {
     assertThat(reachResult.failure()).isSameInstanceAs(reachRoot);
     assertThat(reachRoot.getSuppressed()).asList().containsExactly(unrelatedCyc1);
 
-    // 9. Nested suppressed wrapper carrying an entry that transitively reaches an active outer
-    //    target does not poison the intermediate target or cause it to be dropped.
+    // 9. Nested suppressed wrapper carrying an entry that transitively reaches the outer root
+    //    skips the cyclic entry while preserving unrelated cleanup flat on the root.
     IOException outerPrimary = new IOException("outer-primary");
     IOException innerSibling = new IOException("inner-sibling");
     IllegalStateException wrapsOuter = new IllegalStateException("wraps-outer", outerPrimary);
@@ -412,8 +415,38 @@ public final class ResultTest {
           throw fteOuterPrimary;
         });
     assertThat(outerResult.failure()).isSameInstanceAs(outerPrimary);
-    assertThat(outerPrimary.getSuppressed()).asList().containsExactly(innerSibling);
-    assertThat(innerSibling.getSuppressed()).asList().containsExactly(siblingCleanup);
+    assertThat(outerPrimary.getSuppressed())
+        .asList()
+        .containsExactly(innerSibling, siblingCleanup)
+        .inOrder();
+    assertThat(innerSibling.getSuppressed()).isEmpty();
+
+    // 10. Result.runCatching strips only FailedTaskException, leaving ExecutionException intact
+    //     both as direct/wrapped primary causes and as suppressed entries on stripped wrappers.
+    IOException eeCause = new IOException("ee-cause");
+    ExecutionException directEe = new ExecutionException(eeCause);
+    Result<String> directEeResult =
+        Result.runCatching(() -> {
+          throw directEe;
+        });
+    assertThat(directEeResult.failure()).isSameInstanceAs(directEe);
+
+    Result<String> wrappedEeResult =
+        Result.runCatching(() -> {
+          throw new FailedTaskException(directEe);
+        });
+    assertThat(wrappedEeResult.failure()).isSameInstanceAs(directEe);
+
+    IOException supEeRoot = new IOException("sup-ee-root");
+    ExecutionException suppressedEe = new ExecutionException(new IOException("sup-ee-cause"));
+    FailedTaskException fteWithSupEe = new FailedTaskException(supEeRoot);
+    fteWithSupEe.addSuppressed(suppressedEe);
+    Result<String> supEeResult =
+        Result.runCatching(() -> {
+          throw fteWithSupEe;
+        });
+    assertThat(supEeResult.failure()).isSameInstanceAs(supEeRoot);
+    assertThat(supEeRoot.getSuppressed()).asList().containsExactly(suppressedEe);
   }
 
   @Test
