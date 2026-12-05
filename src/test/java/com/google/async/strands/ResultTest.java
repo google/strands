@@ -19,12 +19,12 @@ package com.google.async.strands;
 import static com.google.common.truth.Truth.assertThat;
 import static org.junit.Assert.assertThrows;
 
-import com.google.async.strands.testing.StrandsRule;
-import com.google.async.strands.testing.StrandsRule.InStrand;
+import java.io.IOException;
+import java.util.Objects;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
-import org.junit.Rule;
+import java.util.function.Predicate;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
@@ -32,232 +32,538 @@ import org.junit.runners.JUnit4;
 @RunWith(JUnit4.class)
 public final class ResultTest {
 
-  @Rule public final StrandsRule strands = StrandsRule.create();
-
   @Test
-  public void result_ok_successfulFieldsAreSet() {
+  public void ok_stateAndAccessors() {
     Result<Integer> result = Result.ofValue(0);
 
     assertThat(result.isOk()).isTrue();
     assertThat(result.isFailed()).isFalse();
-  }
-
-  @Test
-  public void result_ok_canGetValue() {
-    Result<Integer> result = Result.ofValue(0);
-
     assertThat(result.value()).isEqualTo(0);
+    assertThat(result.get()).isEqualTo(0);
+    assertThrows(IllegalStateException.class, result::failure);
   }
 
   @Test
-  public void result_ok_cannotGetFailure() {
-    Result<Integer> result = Result.ofValue(0);
+  public void ok_preservesNullValue() {
+    Result<String> result = Result.ofValue(null);
 
-    assertThrows(IllegalStateException.class, () -> result.failure());
+    assertThat(result.isOk()).isTrue();
+    assertThat(result.value()).isNull();
+    assertThat(result.get()).isNull();
+    assertThat(result.getOrDefault("fallback")).isNull();
   }
 
   @Test
-  public void result_failed_successfulFieldsAreSet() {
-    Result<Integer> result = Result.ofFailure(new IllegalArgumentException());
+  public void failed_stateAndAccessors() {
+    IllegalArgumentException exception = new IllegalArgumentException("bad");
+    Result<Integer> result = Result.ofFailure(exception);
 
     assertThat(result.isOk()).isFalse();
     assertThat(result.isFailed()).isTrue();
-  }
-
-  @Test
-  public void result_failed_cannotGetValue() {
-    Result<Integer> result = Result.ofFailure(new IllegalArgumentException());
-
-    assertThrows(IllegalStateException.class, () -> result.value());
-  }
-
-  @Test
-  public void result_failed_canGetFailure() {
-    IllegalArgumentException exception = new IllegalArgumentException();
-
-    Result<Integer> result = Result.ofFailure(exception);
-
     assertThat(result.failure()).isSameInstanceAs(exception);
+
+    IllegalStateException valueEx = assertThrows(IllegalStateException.class, result::value);
+    assertThat(valueEx).hasCauseThat().isSameInstanceAs(exception);
+
+    FailedTaskException getEx = assertThrows(FailedTaskException.class, result::get);
+    assertThat(getEx).hasCauseThat().isSameInstanceAs(exception);
   }
 
   @Test
-  public void result_ok_canGet() {
-    Result<Integer> result = Result.ofValue(0);
-
-    assertThat(result.get()).isEqualTo(0);
+  public void ofFailure_null_throwsNullPointerException() {
+    assertThrows(NullPointerException.class, () -> Result.ofFailure(null));
   }
 
   @Test
-  public void result_failed_cannotGet() {
-    Result<Integer> result = Result.ofFailure(new IllegalArgumentException());
+  public void runCatching_capturesValueAndNonInterruptedFailures() throws Exception {
+    assertThat(Result.runCatching(() -> "hello")).isEqualTo(Result.ofValue("hello"));
+    assertThat(Result.runCatching(() -> null)).isEqualTo(Result.ofValue(null));
 
-    assertThrows(FailedTaskException.class, () -> result.get());
+    IOException ioEx = new IOException("disk");
+    Result<String> failed =
+        Result.runCatching(
+            () -> {
+              throw ioEx;
+            });
+    assertThat(failed.isFailed()).isTrue();
+    assertThat(failed.failure()).isSameInstanceAs(ioEx);
   }
 
   @Test
-  public void result_ok_ifOk_consumesValue() {
-    AtomicInteger value = new AtomicInteger(0);
+  public void runCatching_neverSwallowsInterruptedException() {
+    InterruptedException ie = new InterruptedException("stop");
+    InterruptedException thrown =
+        assertThrows(
+            InterruptedException.class,
+            () ->
+                Result.runCatching(
+                    () -> {
+                      throw ie;
+                    }));
+    assertThat(thrown).isSameInstanceAs(ie);
+  }
+
+  @Test
+  public void ifOkAndIfFailed_chainableTaps() {
+    AtomicInteger okVal = new AtomicInteger();
+    AtomicReference<Throwable> failVal = new AtomicReference<>();
+
+    Result<Integer> ok = Result.ofValue(7);
+    assertThat(ok.ifOk(okVal::set).ifFailed(failVal::set)).isSameInstanceAs(ok);
+    assertThat(okVal.get()).isEqualTo(7);
+    assertThat(failVal.get()).isNull();
+
+    IllegalStateException err = new IllegalStateException("err");
+    Result<Integer> failed = Result.ofFailure(err);
+    assertThat(failed.ifOk(_ -> okVal.set(99)).ifFailed(failVal::set)).isSameInstanceAs(failed);
+    assertThat(okVal.get()).isEqualTo(7);
+    assertThat(failVal.get()).isSameInstanceAs(err);
+  }
+
+  @Test
+  public void mapAndFlatMap_transformOkAndPreserveFailed() throws Exception {
+    Result<Integer> ok = Result.ofValue(3);
+    assertThat(ok.map(v -> "n=" + v)).isEqualTo(Result.ofValue("n=3"));
+    assertThat(ok.flatMap(v -> Result.ofValue(v * 2))).isEqualTo(Result.ofValue(6));
+
+    IOException err = new IOException("fail");
+    assertThat(ok.flatMap(_ -> Result.ofFailure(err)).failure()).isSameInstanceAs(err);
+
+    Result<Integer> failed = Result.ofFailure(err);
+    assertThat(failed.map(v -> "n=" + v).failure()).isSameInstanceAs(err);
+    assertThat(failed.flatMap(v -> Result.ofValue(v * 2)).failure()).isSameInstanceAs(err);
+  }
+
+  @Test
+  public void recover_allThreeFilterForms() throws Exception {
+    IOException io = new IOException("io-msg");
+    Result<String> failed = Result.ofFailure(io);
+
+    assertThat(failed.recover(t -> "any:" + t.getMessage())).isEqualTo(Result.ofValue("any:io-msg"));
+    assertThat(failed.recover(IOException.class, e -> "io:" + e.getMessage()))
+        .isEqualTo(Result.ofValue("io:io-msg"));
+    assertThat(failed.recover(IllegalArgumentException.class, _ -> "wrong"))
+        .isSameInstanceAs(failed);
+    assertThat(failed.recover(t -> Objects.equals(t.getMessage(), "io-msg"), _ -> "pred-ok"))
+        .isEqualTo(Result.ofValue("pred-ok"));
+    assertThat(failed.recover(_ -> false, _ -> "no")).isSameInstanceAs(failed);
+
+    Result<String> ok = Result.ofValue("good");
+    assertThat(ok.recover(_ -> "unused")).isSameInstanceAs(ok);
+    assertThat(ok.recover(IOException.class, _ -> "unused")).isSameInstanceAs(ok);
+    assertThat(ok.recover(_ -> true, _ -> "unused")).isSameInstanceAs(ok);
+  }
+
+  @Test
+  public void flatRecover_allThreeFilterForms() throws Exception {
+    IOException io = new IOException("io-msg");
+    RuntimeException secondary = new RuntimeException("secondary");
+    Result<String> failed = Result.ofFailure(io);
+
+    assertThat(failed.flatRecover(_ -> Result.ofValue("recovered")))
+        .isEqualTo(Result.ofValue("recovered"));
+    assertThat(failed.flatRecover(IOException.class, _ -> Result.ofFailure(secondary)).failure())
+        .isSameInstanceAs(secondary);
+    assertThat(failed.flatRecover(IllegalArgumentException.class, _ -> Result.ofValue("no")))
+        .isSameInstanceAs(failed);
+    assertThat(failed.flatRecover(Predicate.isEqual(io), _ -> Result.ofValue("pred")))
+        .isEqualTo(Result.ofValue("pred"));
+    assertThat(failed.flatRecover(_ -> false, _ -> Result.ofValue("no"))).isSameInstanceAs(failed);
+
+    Result<String> ok = Result.ofValue("ok");
+    assertThat(ok.flatRecover(_ -> Result.ofValue("x"))).isSameInstanceAs(ok);
+  }
+
+  @Test
+  public void throwIf_allThreeForms() throws Exception {
+    IOException io = new IOException("io-msg");
+    Result<String> failed = Result.ofFailure(io);
+
+    // 1-arg typed rethrow
+    IOException rethrown = assertThrows(IOException.class, () -> failed.throwIf(IOException.class));
+    assertThat(rethrown).isSameInstanceAs(io);
+    assertThat(failed.throwIf(IllegalArgumentException.class)).isSameInstanceAs(failed);
+
+    // 2-arg typed translate
+    IllegalStateException translated =
+        assertThrows(
+            IllegalStateException.class,
+            () ->
+                failed.throwIf(
+                    IOException.class, e -> new IllegalStateException("wrapped:" + e.getMessage())));
+    assertThat(translated).hasMessageThat().isEqualTo("wrapped:io-msg");
+    assertThat(
+            failed.throwIf(IllegalArgumentException.class, _ -> new IllegalStateException("no")))
+        .isSameInstanceAs(failed);
+
+    // Predicate translate
+    Predicate<Throwable> matchesIo = Predicate.isEqual(io);
+    IllegalStateException predThrown =
+        assertThrows(
+            IllegalStateException.class,
+            () -> failed.throwIf(matchesIo, _ -> new IllegalStateException("pred")));
+    assertThat(predThrown).hasMessageThat().isEqualTo("pred");
+    assertThat(failed.throwIf(_ -> false, _ -> new IllegalStateException("no")))
+        .isSameInstanceAs(failed);
+
+    // Ok passes through all forms
+    Result<String> ok = Result.ofValue("fine");
+    assertThat(ok.throwIf(IOException.class)).isSameInstanceAs(ok);
+    assertThat(ok.throwIf(IOException.class, _ -> new IllegalStateException())).isSameInstanceAs(ok);
+    assertThat(ok.throwIf(_ -> true, _ -> new IllegalStateException())).isSameInstanceAs(ok);
+  }
+
+  @Test
+  public void terminalUnwrappers_getOrDefault_getOrElse_getOrThrow_fold() throws Exception {
+    Result<String> ok = Result.ofValue("val");
+    IOException io = new IOException("boom");
+    Result<String> failed = Result.ofFailure(io);
+
+    assertThat(ok.getOrDefault("def")).isEqualTo("val");
+    assertThat(failed.getOrDefault("def")).isEqualTo("def");
+
+    assertThat(ok.getOrElse(_ -> "else")).isEqualTo("val");
+    assertThat(failed.getOrElse(t -> "else:" + t.getMessage())).isEqualTo("else:boom");
+
+    assertThat(ok.getOrThrow(IllegalStateException::new)).isEqualTo("val");
+    IllegalStateException thrown =
+        assertThrows(
+            IllegalStateException.class, () -> failed.getOrThrow(IllegalStateException::new));
+    assertThat(thrown).hasCauseThat().isSameInstanceAs(io);
+
+    String okFolded = ok.fold(s -> "ok:" + s, t -> "fail:" + t.getMessage());
+    String failedFolded = failed.fold(s -> "ok:" + s, t -> "fail:" + t.getMessage());
+    assertThat(okFolded).isEqualTo("ok:val");
+    assertThat(failedFolded).isEqualTo("fail:boom");
+  }
+
+  @Test
+  public void pecsCompliance() throws Exception {
     Result<Integer> result = Result.ofValue(1);
-
-    result.ifOk(value::set);
-
-    assertThat(value.get()).isEqualTo(1);
-  }
-
-  @Test
-  public void result_failed_ifOk_doesNotConsumeValue() {
-    AtomicInteger value = new AtomicInteger(0);
-    Result<Integer> result = Result.ofFailure(new IllegalArgumentException());
-
-    result.ifOk(value::set);
-
-    assertThat(value.get()).isEqualTo(0);
-  }
-
-  @Test
-  public void result_ok_ifFailed_doesNotConsumeValue() {
-    AtomicInteger value = new AtomicInteger(0);
-    Result<Integer> result = Result.ofValue(1);
-
-    result.ifFailed(_ -> value.set(1));
-
-    assertThat(value.get()).isEqualTo(0);
-  }
-
-  @Test
-  public void result_failed_ifFailed_consumesValue() {
-    IllegalArgumentException exception = new IllegalArgumentException();
-    AtomicReference<Throwable> value = new AtomicReference<>(null);
-    Result<Integer> result = Result.ofFailure(exception);
-
-    result.ifFailed(value::set);
-
-    assertThat(value.get()).isSameInstanceAs(exception);
-  }
-
-  @Test
-  public void result_ok_map_transformsValue() throws Exception {
-    Result<Integer> result = Result.ofValue(1);
-
-    Result<String> mapped = result.map(v -> "number " + v);
-
-    assertThat(mapped.value()).isEqualTo("number 1");
-  }
-
-  @Test
-  public void result_failed_map_returnsFailed() throws Exception {
-    Exception exception = new Exception();
-    Result<Integer> result = Result.ofFailure(exception);
-
-    Result<String> mapped = result.map(v -> "number " + v);
-
-    assertThat(mapped.failure()).isSameInstanceAs(exception);
-  }
-
-  @Test
-  public void result_ok_mapOrDefault_transformsValue() throws Exception {
-    Result<Integer> result = Result.ofValue(1);
-
-    Result<String> mapped = result.mapOrDefault(v -> "number " + v, "default");
-
-    assertThat(mapped.value()).isEqualTo("number 1");
-  }
-
-  @Test
-  public void result_failed_mapOrDefault_returnsDefault() throws Exception {
-    Result<Integer> result = Result.ofFailure(new Exception());
-
-    Result<String> mapped = result.mapOrDefault(v -> "number " + v, "default");
-
-    assertThat(mapped.value()).isEqualTo("default");
-  }
-
-  @Test
-  public void result_ok_mapOrElse_transformsValue() throws Exception {
-    Result<Integer> result = Result.ofValue(1);
-
-    Result<String> mapped = result.mapOrElse(v -> "number " + v, () -> "default");
-
-    assertThat(mapped.value()).isEqualTo("number 1");
-  }
-
-  @Test
-  public void result_failed_mapOrElse_returnsTaskResult() throws Exception {
-    Result<Integer> result = Result.ofFailure(new Exception());
-
-    Result<String> mapped = result.mapOrElse(v -> "number " + v, () -> "default");
-
-    assertThat(mapped.value()).isEqualTo("default");
-  }
-
-  @Test
-  public void result_ok_flatMap_transformsValue() throws Exception {
-    Result<Integer> result = Result.ofValue(1);
-
-    Result<String> flatMapped = result.flatMap(v -> Result.ofValue("number " + v));
-
-    assertThat(flatMapped.value()).isEqualTo("number 1");
-  }
-
-  @Test
-  public void result_ok_flatMap_toFailed() throws Exception {
-    Result<Integer> result = Result.ofValue(1);
-    Exception exception = new Exception();
-
-    Result<String> flatMapped = result.flatMap(v -> Result.ofFailure(exception));
-
-    assertThat(flatMapped.failure()).isSameInstanceAs(exception);
-  }
-
-  @Test
-  @InStrand
-  public void result_ok_mapAsync_transformsValue() throws Exception {
-    Result<Integer> input = Result.ofValue(1);
-
-    Result<String> mapped = input.mapAsync(v -> "number " + v);
-
-    assertThat(mapped.value()).isEqualTo("number 1");
-  }
-
-  @Test
-  @InStrand
-  public void result_ok_flatMapAsync_transformsValue() throws Exception {
-    Result<Integer> input = Result.ofValue(1);
-
-    Result<String> flatMapped = input.flatMapAsync(v -> Result.ofValue("number " + v));
-
-    assertThat(flatMapped.value()).isEqualTo("number 1");
-  }
-
-  @Test
-  @InStrand
-  public void result_ok_flatMapAsync_toFailed() throws Exception {
-    Exception exception = new Exception();
-    Result<Integer> input = Result.ofValue(1);
-
-    Result<String> flatMapped = input.flatMapAsync(v -> Result.ofFailure(exception));
-
-    assertThat(flatMapped.failure()).isSameInstanceAs(exception);
-  }
-
-  @Test
-  public void result_ok_ifOk_pecsCompliance() {
-    Result<Integer> result = Result.ofValue(1);
-    AtomicReference<Number> value = new AtomicReference<>(null);
-    Consumer<Number> action = value::set;
+    AtomicReference<Number> captured = new AtomicReference<>();
+    Consumer<Number> action = captured::set;
 
     result.ifOk(action);
+    assertThat(captured.get()).isEqualTo(1);
 
-    assertThat(value.get()).isEqualTo(1);
+    Transform<Number, String, Exception> transform = n -> "number " + n;
+    assertThat(result.map(transform).value()).isEqualTo("number 1");
   }
 
   @Test
-  public void result_ok_map_pecsCompliance() throws Exception {
-    Result<Integer> result = Result.ofValue(1);
-    Transform<Number, String, Exception> transform = n -> "number " + n;
+  public void nullCallbackReturns_throwNullPointerException() {
+    Result<String> ok = Result.ofValue("val");
+    Result<String> failed = Result.ofFailure(new IOException("boom"));
 
-    Result<String> mapped = result.map(transform);
+    assertThrows(NullPointerException.class, () -> ok.flatMap(_ -> null));
+    assertThrows(NullPointerException.class, () -> failed.flatRecover(_ -> null));
+    assertThrows(
+        NullPointerException.class, () -> failed.flatRecover(IOException.class, _ -> null));
+    assertThrows(NullPointerException.class, () -> failed.flatRecover(_ -> true, _ -> null));
+    assertThrows(NullPointerException.class, () -> failed.throwIf(IOException.class, _ -> null));
+    assertThrows(NullPointerException.class, () -> failed.throwIf(_ -> true, _ -> null));
+    assertThrows(NullPointerException.class, () -> failed.getOrThrow(_ -> null));
+  }
 
-    assertThat(mapped.value()).isEqualTo("number 1");
+  @Test
+  public void callbacks_propagateThrownExceptionsDirectlyWithoutCapturing() {
+    Result<String> ok = Result.ofValue("val");
+    Result<String> failed = Result.ofFailure(new IOException("original"));
+    IOException checkedBoom = new IOException("callback-checked");
+    IllegalStateException uncheckedBoom = new IllegalStateException("callback-unchecked");
+
+    assertThat(
+            assertThrows(
+                IllegalStateException.class,
+                () ->
+                    ok.ifOk(
+                        _ -> {
+                          throw uncheckedBoom;
+                        })))
+        .isSameInstanceAs(uncheckedBoom);
+    assertThat(
+            assertThrows(
+                IllegalStateException.class,
+                () ->
+                    failed.ifFailed(
+                        _ -> {
+                          throw uncheckedBoom;
+                        })))
+        .isSameInstanceAs(uncheckedBoom);
+
+    assertThat(
+            assertThrows(
+                IOException.class,
+                () ->
+                    ok.map(
+                        _ -> {
+                          throw checkedBoom;
+                        })))
+        .isSameInstanceAs(checkedBoom);
+    assertThat(
+            assertThrows(
+                IllegalStateException.class,
+                () ->
+                    ok.map(
+                        _ -> {
+                          throw uncheckedBoom;
+                        })))
+        .isSameInstanceAs(uncheckedBoom);
+    assertThat(
+            assertThrows(
+                IOException.class,
+                () ->
+                    ok.flatMap(
+                        _ -> {
+                          throw checkedBoom;
+                        })))
+        .isSameInstanceAs(checkedBoom);
+    assertThat(
+            assertThrows(
+                IllegalStateException.class,
+                () ->
+                    ok.flatMap(
+                        _ -> {
+                          throw uncheckedBoom;
+                        })))
+        .isSameInstanceAs(uncheckedBoom);
+
+    assertThat(
+            assertThrows(
+                IOException.class,
+                () ->
+                    failed.recover(
+                        _ -> {
+                          throw checkedBoom;
+                        })))
+        .isSameInstanceAs(checkedBoom);
+    assertThat(
+            assertThrows(
+                IOException.class,
+                () ->
+                    failed.recover(
+                        IOException.class,
+                        _ -> {
+                          throw checkedBoom;
+                        })))
+        .isSameInstanceAs(checkedBoom);
+    assertThat(
+            assertThrows(
+                IOException.class,
+                () ->
+                    failed.recover(
+                        _ -> true,
+                        _ -> {
+                          throw checkedBoom;
+                        })))
+        .isSameInstanceAs(checkedBoom);
+    assertThat(
+            assertThrows(
+                IllegalStateException.class,
+                () ->
+                    failed.recover(
+                        _ -> {
+                          throw uncheckedBoom;
+                        },
+                        _ -> "unused")))
+        .isSameInstanceAs(uncheckedBoom);
+
+    assertThat(
+            assertThrows(
+                IOException.class,
+                () ->
+                    failed.flatRecover(
+                        _ -> {
+                          throw checkedBoom;
+                        })))
+        .isSameInstanceAs(checkedBoom);
+    assertThat(
+            assertThrows(
+                IOException.class,
+                () ->
+                    failed.flatRecover(
+                        IOException.class,
+                        _ -> {
+                          throw checkedBoom;
+                        })))
+        .isSameInstanceAs(checkedBoom);
+    assertThat(
+            assertThrows(
+                IOException.class,
+                () ->
+                    failed.flatRecover(
+                        _ -> true,
+                        _ -> {
+                          throw checkedBoom;
+                        })))
+        .isSameInstanceAs(checkedBoom);
+    assertThat(
+            assertThrows(
+                IllegalStateException.class,
+                () ->
+                    failed.flatRecover(
+                        _ -> {
+                          throw uncheckedBoom;
+                        },
+                        _ -> ok)))
+        .isSameInstanceAs(uncheckedBoom);
+
+    assertThat(
+            assertThrows(
+                IllegalStateException.class,
+                () ->
+                    failed.throwIf(
+                        IOException.class,
+                        _ -> {
+                          throw uncheckedBoom;
+                        })))
+        .isSameInstanceAs(uncheckedBoom);
+    assertThat(
+            assertThrows(
+                IllegalStateException.class,
+                () ->
+                    failed.throwIf(
+                        _ -> {
+                          throw uncheckedBoom;
+                        },
+                        _ -> new RuntimeException("unused"))))
+        .isSameInstanceAs(uncheckedBoom);
+    assertThat(
+            assertThrows(
+                IllegalStateException.class,
+                () ->
+                    failed.throwIf(
+                        _ -> true,
+                        _ -> {
+                          throw uncheckedBoom;
+                        })))
+        .isSameInstanceAs(uncheckedBoom);
+
+    assertThat(
+            assertThrows(
+                IOException.class,
+                () ->
+                    failed.getOrElse(
+                        _ -> {
+                          throw checkedBoom;
+                        })))
+        .isSameInstanceAs(checkedBoom);
+    assertThat(
+            assertThrows(
+                IllegalStateException.class,
+                () ->
+                    failed.getOrThrow(
+                        _ -> {
+                          throw uncheckedBoom;
+                        })))
+        .isSameInstanceAs(uncheckedBoom);
+
+    assertThat(
+            assertThrows(
+                IOException.class,
+                () ->
+                    ok.fold(
+                        _ -> {
+                          throw checkedBoom;
+                        },
+                        _ -> "unused")))
+        .isSameInstanceAs(checkedBoom);
+    assertThat(
+            assertThrows(
+                IOException.class,
+                () ->
+                    failed.fold(
+                        _ -> "unused",
+                        _ -> {
+                          throw checkedBoom;
+                        })))
+        .isSameInstanceAs(checkedBoom);
+  }
+
+  @Test
+  public void nullArguments_throwNullPointerExceptionEagerlyEvenOnInactiveBranch() {
+    Result<String> ok = Result.ofValue("val");
+    Result<String> failed = Result.ofFailure(new IOException("boom"));
+
+    assertThrows(NullPointerException.class, () -> Result.runCatching(null));
+
+    assertThrows(NullPointerException.class, () -> failed.ifOk(null));
+    assertThrows(NullPointerException.class, () -> ok.ifFailed(null));
+    assertThrows(NullPointerException.class, () -> failed.map(null));
+    assertThrows(NullPointerException.class, () -> failed.flatMap(null));
+
+    assertThrows(NullPointerException.class, () -> ok.recover(null));
+    assertThrows(
+        NullPointerException.class, () -> ok.recover((Class<IOException>) null, _ -> "unused"));
+    assertThrows(NullPointerException.class, () -> ok.recover(IOException.class, null));
+    assertThrows(
+        NullPointerException.class, () -> ok.recover((Predicate<Throwable>) null, _ -> "unused"));
+    assertThrows(NullPointerException.class, () -> ok.recover(_ -> true, null));
+
+    assertThrows(NullPointerException.class, () -> ok.flatRecover(null));
+    assertThrows(
+        NullPointerException.class, () -> ok.flatRecover((Class<IOException>) null, _ -> ok));
+    assertThrows(NullPointerException.class, () -> ok.flatRecover(IOException.class, null));
+    assertThrows(
+        NullPointerException.class, () -> ok.flatRecover((Predicate<Throwable>) null, _ -> ok));
+    assertThrows(NullPointerException.class, () -> ok.flatRecover(_ -> true, null));
+
+    assertThrows(NullPointerException.class, () -> ok.throwIf(null));
+    assertThrows(
+        NullPointerException.class,
+        () -> ok.throwIf((Class<IOException>) null, _ -> new IllegalStateException()));
+    assertThrows(NullPointerException.class, () -> ok.throwIf(IOException.class, null));
+    assertThrows(
+        NullPointerException.class,
+        () -> ok.throwIf((Predicate<Throwable>) null, _ -> new IllegalStateException()));
+    assertThrows(NullPointerException.class, () -> ok.throwIf(_ -> true, null));
+
+    assertThrows(NullPointerException.class, () -> ok.getOrElse(null));
+    assertThrows(NullPointerException.class, () -> ok.getOrThrow(null));
+
+    assertThrows(NullPointerException.class, () -> ok.fold(null, _ -> "unused"));
+    assertThrows(NullPointerException.class, () -> ok.fold(s -> s, null));
+    assertThrows(NullPointerException.class, () -> failed.fold(null, _ -> "unused"));
+    assertThrows(NullPointerException.class, () -> failed.fold(s -> s, null));
+  }
+
+  @Test
+  public void nullableOutputs_failedTaskExceptionIdempotency_andEdgeCases() throws Exception {
+    Result<String> ok = Result.ofValue("val");
+    Result<String> failed = Result.ofFailure(new IOException("boom"));
+
+    Result<String> mappedNull = ok.map(_ -> null);
+    assertThat(mappedNull.isOk()).isTrue();
+    assertThat(mappedNull.value()).isNull();
+
+    Result<String> recoveredNull = failed.recover(_ -> null);
+    assertThat(recoveredNull.isOk()).isTrue();
+    assertThat(recoveredNull.value()).isNull();
+
+    assertThat(failed.getOrDefault(null)).isNull();
+    assertThat(failed.getOrElse(_ -> null)).isNull();
+    String okFoldedNull = ok.fold(_ -> null, _ -> "unused");
+    String failedFoldedNull = failed.fold(_ -> "unused", _ -> null);
+    assertThat(okFoldedNull).isNull();
+    assertThat(failedFoldedNull).isNull();
+
+    FailedTaskException existingFte = new FailedTaskException(new IOException("wrapped-once"));
+    Result<String> existingFteResult = Result.ofFailure(existingFte);
+    FailedTaskException rethrown =
+        assertThrows(FailedTaskException.class, existingFteResult::get);
+    assertThat(rethrown).isSameInstanceAs(existingFte);
+
+    assertThat(ok.flatRecover(IOException.class, _ -> Result.ofValue("unused")))
+        .isSameInstanceAs(ok);
+    assertThat(ok.flatRecover(_ -> true, _ -> Result.ofValue("unused"))).isSameInstanceAs(ok);
+
+    AssertionError error = new AssertionError("non-interrupted-error");
+    Result<String> capturedError =
+        Result.runCatching(
+            () -> {
+              throw error;
+            });
+    assertThat(capturedError.isFailed()).isTrue();
+    assertThat(capturedError.failure()).isSameInstanceAs(error);
   }
 }
