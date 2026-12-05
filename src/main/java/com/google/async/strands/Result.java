@@ -19,12 +19,6 @@ package com.google.async.strands;
 import static java.util.Objects.requireNonNull;
 
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
-import java.util.ArrayDeque;
-import java.util.ArrayList;
-import java.util.Collections;
-import java.util.IdentityHashMap;
-import java.util.List;
-import java.util.Set;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
@@ -78,106 +72,7 @@ public sealed interface Result<T extends @Nullable Object> permits Result.Ok, Re
       if (t instanceof InterruptedException e) {
         throw e;
       }
-      return ofFailure(unwrapFailedTaskException(t));
-    }
-  }
-
-  private static Throwable unwrapFailedTaskException(Throwable t) {
-    if (!(t instanceof FailedTaskException fte)) {
-      return t;
-    }
-    Throwable firstCause = fte.getCause();
-    if (!(firstCause instanceof FailedTaskException) && fte.getSuppressed().length == 0) {
-      return firstCause;
-    }
-    return unwrapSlowPath(
-        fte,
-        Collections.newSetFromMap(new IdentityHashMap<>()),
-        Collections.newSetFromMap(new IdentityHashMap<>()));
-  }
-
-  // Assumes acyclic FailedTaskException cause chains (enforced by final constructor), realistic
-  // suppressed-wrapper nesting depth, and no concurrent cross-thread cycle creation on shared
-  // Throwables.
-  private static Throwable unwrapSlowPath(
-      FailedTaskException start, Set<Throwable> visitedWrappers, Set<Throwable> activeTargets) {
-    @Nullable List<Throwable> rawSuppressed = null;
-    Throwable current = start;
-    while (current instanceof FailedTaskException fte) {
-      if (visitedWrappers.add(fte)) {
-        for (Throwable s : fte.getSuppressed()) {
-          if (rawSuppressed == null) {
-            rawSuppressed = new ArrayList<>();
-          }
-          rawSuppressed.add(s);
-        }
-      }
-      current = fte.getCause();
-    }
-    if (rawSuppressed != null) {
-      boolean addedTarget = activeTargets.add(current);
-      try {
-        Set<Throwable> causeChain = Collections.newSetFromMap(new IdentityHashMap<>());
-        for (Throwable c = current; c != null && causeChain.add(c); c = c.getCause()) {}
-        for (Throwable s : rawSuppressed) {
-          Throwable normalized =
-              s instanceof FailedTaskException nested
-                  ? unwrapSlowPath(nested, visitedWrappers, activeTargets)
-                  : s;
-          if (!causeChain.contains(normalized) && !reachesAny(normalized, activeTargets)) {
-            addSuppressedIfAbsent(current, normalized);
-          }
-        }
-      } finally {
-        if (addedTarget) {
-          activeTargets.remove(current);
-        }
-      }
-    }
-    return current;
-  }
-
-  private static boolean reachesAny(Throwable start, Set<Throwable> targets) {
-    if (targets.contains(start)) {
-      return true;
-    }
-    Set<Throwable> visited = Collections.newSetFromMap(new IdentityHashMap<>());
-    ArrayDeque<Throwable> stack = new ArrayDeque<>();
-    visited.add(start);
-    stack.push(start);
-    while (!stack.isEmpty()) {
-      Throwable node = stack.pop();
-      Throwable cause = node.getCause();
-      if (cause != null) {
-        if (targets.contains(cause)) {
-          return true;
-        }
-        if (visited.add(cause)) {
-          stack.push(cause);
-        }
-      }
-      for (Throwable sup : node.getSuppressed()) {
-        if (targets.contains(sup)) {
-          return true;
-        }
-        if (visited.add(sup)) {
-          stack.push(sup);
-        }
-      }
-    }
-    return false;
-  }
-
-  // Reference identity is intentional: Throwable deduplication is by object identity.
-  @SuppressWarnings("ReferenceEquality")
-  private static void addSuppressedIfAbsent(Throwable target, Throwable suppressed) {
-    synchronized (target) {
-      for (Throwable existing : target.getSuppressed()) {
-        if (existing == suppressed) {
-          return;
-        }
-      }
-      target.addSuppressed(suppressed);
+      return ofFailure(Exceptions.unwrapFailedTaskException(t));
     }
   }
 
