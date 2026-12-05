@@ -16,48 +16,267 @@
 
 package com.google.async.strands;
 
+import static java.util.Objects.requireNonNull;
+
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
-import java.time.Duration;
-import java.util.concurrent.Future;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import org.jspecify.annotations.Nullable;
 
 /**
- * A union type of either a value or failure (exception) that represents the result of a {@link
- * Strand}.
+ * A pure, scope-independent immutable union of either a value ({@link Ok}) or a failure ({@link
+ * Failed}) representing the terminal outcome of a {@link Strand} or inline computation.
+ *
+ * <p>Operations split into fluent chaining combinators that return a {@code Result} (taps, value
+ * transforms, failure recovery, and selective rethrows) and terminal unwrappers that extract a
+ * value or collapse both branches.
+ *
+ * <p>Callbacks propagate thrown exceptions directly rather than capturing them into {@link Failed};
+ * compose {@link #runCatching} to capture inline non-{@link InterruptedException} failures.
+ * Combinators that expect a {@code Result} or {@link Throwable} from a callback reject {@code null}
+ * returns with {@link NullPointerException}.
  */
 public sealed interface Result<T extends @Nullable Object> permits Result.Ok, Result.Failed {
 
-  /** Returns {@code true} if this result represents a successful {@link Strand}. */
-  boolean isOk();
+  /** Returns a {@link Result} that succeeded with the given {@code value} (which may be null). */
+  static <T extends @Nullable Object> Result<T> ofValue(T value) {
+    return new Ok<>(value);
+  }
+
+  /** Returns a {@link Result} that failed with the given non-null {@link Throwable}. */
+  static <T extends @Nullable Object> Result<T> ofFailure(Throwable failure) {
+    return new Failed<>(failure);
+  }
 
   /**
-   * Returns {@code true} if this result represents a failed (including cancelled and timeouts)
-   * {@link Strand}.
+   * Executes {@code task} inline on the calling thread and captures its value or non-{@link
+   * InterruptedException} failure into a {@link Result}.
+   *
+   * <p>Unlike a catch-all block, {@link InterruptedException} is never swallowed and is rethrown
+   * directly so cooperative interruption is preserved.
    */
+  static <T extends @Nullable Object> Result<T> runCatching(Task<T, ? extends Throwable> task)
+      throws InterruptedException {
+    requireNonNull(task);
+    try {
+      return ofValue(task.run());
+    } catch (Throwable t) {
+      if (t instanceof InterruptedException e) {
+        throw e;
+      }
+      return ofFailure(t);
+    }
+  }
+
+  /** Returns {@code true} if this result represents a successful outcome. */
+  boolean isOk();
+
+  /** Returns {@code true} if this result represents a failed outcome (including early stops). */
   boolean isFailed();
 
   /**
-   * Returns the value a {@link Strand} completed successfully with.
+   * Returns the successful value (which may be {@code null}).
    *
-   * @throws IllegalStateException if this result represents a failure.
+   * @throws IllegalStateException if this result is failed (with {@link #failure()} as cause)
    */
   T value();
 
   /**
-   * Returns the exception a {@link Strand} failed with.
+   * Returns the failure cause.
    *
-   * @throws IllegalStateException if this result represents a success.
+   * @throws IllegalStateException if this result is successful
    */
   Throwable failure();
 
   /**
-   * Returns the value of this result or throws the exception that describes the failure of this
-   * result.
-   *
-   * @throws FailedTaskException that wraps {@link #failure()} if this result is failed
+   * If this result is successful, invokes {@code action} with {@link #value()}; returns {@code
+   * this} for fluent chaining.
+   */
+  @CanIgnoreReturnValue
+  default Result<T> ifOk(Consumer<? super T> action) {
+    requireNonNull(action);
+    if (isOk()) {
+      action.accept(value());
+    }
+    return this;
+  }
+
+  /**
+   * If this result is failed, invokes {@code action} with {@link #failure()}; returns {@code this}
+   * for fluent chaining.
+   */
+  @CanIgnoreReturnValue
+  default Result<T> ifFailed(Consumer<? super Throwable> action) {
+    requireNonNull(action);
+    if (isFailed()) {
+      action.accept(failure());
+    }
+    return this;
+  }
+
+  /**
+   * Transforms a successful value using {@code transform}, preserving a failure unchanged.
+   */
+  // Failed<T> holds no T value; casting a failed Result<T> to Result<R> is safe.
+  @SuppressWarnings("unchecked")
+  default <R extends @Nullable Object, X extends Throwable> Result<R> map(
+      Transform<? super T, ? extends R, X> transform) throws X {
+    requireNonNull(transform);
+    return isOk() ? ofValue(transform.apply(value())) : (Result<R>) this;
+  }
+
+  /**
+   * Transforms a successful value into a new {@link Result} using {@code transform}, preserving a
+   * failure unchanged.
+   */
+  // Sealed Result is immutable/covariant and Failed<T> holds no T value; both casts are safe.
+  @SuppressWarnings("unchecked")
+  default <R extends @Nullable Object, X extends Throwable> Result<R> flatMap(
+      Transform<? super T, ? extends Result<? extends R>, X> transform) throws X {
+    requireNonNull(transform);
+    return isOk() ? (Result<R>) requireNonNull(transform.apply(value())) : (Result<R>) this;
+  }
+
+  /**
+   * Recovers any failure into a successful {@link Result} by applying {@code recovery} to {@link
+   * #failure()}; returns {@code this} unchanged if successful.
+   */
+  default <X extends Throwable> Result<T> recover(
+      Transform<? super Throwable, ? extends T, X> recovery) throws X {
+    requireNonNull(recovery);
+    return isFailed() ? ofValue(recovery.apply(failure())) : this;
+  }
+
+  /**
+   * Recovers failures matching {@code failureClass} into a successful {@link Result} by applying
+   * {@code recovery} to the matched exception; returns {@code this} unchanged if successful or if
+   * the failure does not match.
+   */
+  default <E extends Throwable, X extends Throwable> Result<T> recover(
+      Class<E> failureClass, Transform<? super E, ? extends T, X> recovery) throws X {
+    requireNonNull(failureClass);
+    requireNonNull(recovery);
+    if (isFailed() && failureClass.isInstance(failure())) {
+      return ofValue(recovery.apply(failureClass.cast(failure())));
+    }
+    return this;
+  }
+
+  /**
+   * Recovers failures matching {@code failurePredicate} into a successful {@link Result} by
+   * applying {@code recovery} to {@link #failure()}; returns {@code this} unchanged if successful
+   * or if the predicate does not match.
+   */
+  default <X extends Throwable> Result<T> recover(
+      Predicate<? super Throwable> failurePredicate,
+      Transform<? super Throwable, ? extends T, X> recovery)
+      throws X {
+    requireNonNull(failurePredicate);
+    requireNonNull(recovery);
+    if (isFailed() && failurePredicate.test(failure())) {
+      return ofValue(recovery.apply(failure()));
+    }
+    return this;
+  }
+
+  /**
+   * Recovers any failure by incorporating the {@link Result} returned by {@code recovery}; returns
+   * {@code this} unchanged if successful.
+   */
+  // Sealed Result is immutable/covariant; widening Result<? extends T> to Result<T> is safe.
+  @SuppressWarnings("unchecked")
+  default <X extends Throwable> Result<T> flatRecover(
+      Transform<? super Throwable, ? extends Result<? extends T>, X> recovery) throws X {
+    requireNonNull(recovery);
+    return isFailed() ? (Result<T>) requireNonNull(recovery.apply(failure())) : this;
+  }
+
+  /**
+   * Recovers failures matching {@code failureClass} by incorporating the {@link Result} returned by
+   * {@code recovery}; returns {@code this} unchanged if successful or if the failure does not
+   * match.
+   */
+  // Sealed Result is immutable/covariant; widening Result<? extends T> to Result<T> is safe.
+  @SuppressWarnings("unchecked")
+  default <E extends Throwable, X extends Throwable> Result<T> flatRecover(
+      Class<E> failureClass, Transform<? super E, ? extends Result<? extends T>, X> recovery)
+      throws X {
+    requireNonNull(failureClass);
+    requireNonNull(recovery);
+    if (isFailed() && failureClass.isInstance(failure())) {
+      return (Result<T>) requireNonNull(recovery.apply(failureClass.cast(failure())));
+    }
+    return this;
+  }
+
+  /**
+   * Recovers failures matching {@code failurePredicate} by incorporating the {@link Result}
+   * returned by {@code recovery}; returns {@code this} unchanged if successful or if the predicate
+   * does not match.
+   */
+  // Sealed Result is immutable/covariant; widening Result<? extends T> to Result<T> is safe.
+  @SuppressWarnings("unchecked")
+  default <X extends Throwable> Result<T> flatRecover(
+      Predicate<? super Throwable> failurePredicate,
+      Transform<? super Throwable, ? extends Result<? extends T>, X> recovery)
+      throws X {
+    requireNonNull(failurePredicate);
+    requireNonNull(recovery);
+    if (isFailed() && failurePredicate.test(failure())) {
+      return (Result<T>) requireNonNull(recovery.apply(failure()));
+    }
+    return this;
+  }
+
+  /**
+   * Rethrows {@link #failure()} directly if this result is failed with an instance of {@code
+   * failureClass}; otherwise returns {@code this}.
+   */
+  @CanIgnoreReturnValue
+  default <E extends Throwable> Result<T> throwIf(Class<E> failureClass) throws E {
+    requireNonNull(failureClass);
+    if (isFailed() && failureClass.isInstance(failure())) {
+      throw failureClass.cast(failure());
+    }
+    return this;
+  }
+
+  /**
+   * Throws the exception produced by {@code exceptionTransform} if this result is failed with an
+   * instance of {@code failureClass}; otherwise returns {@code this}.
+   */
+  @CanIgnoreReturnValue
+  default <E extends Throwable, X extends Throwable> Result<T> throwIf(
+      Class<E> failureClass, Function<? super E, ? extends X> exceptionTransform) throws X {
+    requireNonNull(failureClass);
+    requireNonNull(exceptionTransform);
+    if (isFailed() && failureClass.isInstance(failure())) {
+      throw requireNonNull(exceptionTransform.apply(failureClass.cast(failure())));
+    }
+    return this;
+  }
+
+  /**
+   * Throws the exception produced by {@code exceptionTransform} if this result is failed and
+   * matches {@code failurePredicate}; otherwise returns {@code this}.
+   */
+  @CanIgnoreReturnValue
+  default <X extends Throwable> Result<T> throwIf(
+      Predicate<? super Throwable> failurePredicate,
+      Function<? super Throwable, ? extends X> exceptionTransform)
+      throws X {
+    requireNonNull(failurePredicate);
+    requireNonNull(exceptionTransform);
+    if (isFailed() && failurePredicate.test(failure())) {
+      throw requireNonNull(exceptionTransform.apply(failure()));
+    }
+    return this;
+  }
+
+  /**
+   * Returns {@link #value()} if successful, or throws {@link FailedTaskException#wrap(Throwable)}
+   * wrapping {@link #failure()} if failed.
    */
   default T get() {
     if (isOk()) {
@@ -66,653 +285,49 @@ public sealed interface Result<T extends @Nullable Object> permits Result.Ok, Re
     throw FailedTaskException.wrap(failure());
   }
 
+  /** Returns {@link #value()} if successful, or {@code defaultValue} if failed. */
+  default T getOrDefault(T defaultValue) {
+    return isOk() ? value() : defaultValue;
+  }
+
   /**
-   * If the result is not failed, performs the given {@code action} with the result's value,
-   * otherwise does nothing.
+   * Returns {@link #value()} if successful, or computes a fallback value from {@link #failure()}
+   * using {@code fallback} if failed.
    */
-  default void ifOk(Consumer<? super T> action) {
+  default <X extends Throwable> T getOrElse(Transform<? super Throwable, ? extends T, X> fallback)
+      throws X {
+    requireNonNull(fallback);
+    return isOk() ? value() : fallback.apply(failure());
+  }
+
+  /**
+   * Returns {@link #value()} if successful, or throws the exception produced by {@code
+   * exceptionTransform} from {@link #failure()} if failed.
+   */
+  default <X extends Throwable> T getOrThrow(
+      Function<? super Throwable, ? extends X> exceptionTransform) throws X {
+    requireNonNull(exceptionTransform);
     if (isOk()) {
-      action.accept(value());
+      return value();
     }
+    throw requireNonNull(exceptionTransform.apply(failure()));
   }
 
   /**
-   * If the result is failed, performs the given {@code action} with the result's failure, otherwise
-   * does nothing.
-   *
-   * <p>The {@link Consumer} should not throw the provided exception, {@link #orElseThrow} should be
-   * used instead.
+   * Collapses both branches into a single value by applying {@code onSuccess} to {@link #value()}
+   * if successful, or {@code onFailure} to {@link #failure()} if failed.
    */
-  default void ifFailed(Consumer<? super Throwable> action) {
-    if (isFailed()) {
-      action.accept(failure());
-    }
+  default <R extends @Nullable Object, X extends Throwable, Y extends Throwable> R fold(
+      Transform<? super T, ? extends R, X> onSuccess,
+      Transform<? super Throwable, ? extends R, Y> onFailure)
+      throws X, Y {
+    requireNonNull(onSuccess);
+    requireNonNull(onFailure);
+    return isOk() ? onSuccess.apply(value()) : onFailure.apply(failure());
   }
 
-  /**
-   * Returns a {@code Result} whose value is either this result's value or {@code defaultValue} if
-   * this result is failed.
-   */
-  default <R extends T> Result<T> orElse(R defaultValue) {
-    return !isOk() ? ofValue(defaultValue) : this;
-  }
-
-  /**
-   * Returns a {@code Result} whose value is either this result's value or {@code defaultValue} if
-   * this result is failed with a {@link Throwable} that is an instance of a specific {@link Class}.
-   *
-   * <p>If this result is failed with a failure of a different {@code Class}, this result is
-   * returned unchanged.
-   */
-  default <R extends T> Result<T> orElse(Class<? extends Throwable> failureClass, R defaultValue) {
-    return !isOk() && failureClass.isInstance(failure()) ? ofValue(defaultValue) : this;
-  }
-
-  /**
-   * Returns a {@code Result} whose value is either this result's value or {@code defaultValue} if
-   * this result is failed with a {@link Throwable} that matches a {@link Predicate}.
-   *
-   * <p>If this result is failed and the {@code Predicate} does not match the failure, this result
-   * is returned unchanged.
-   */
-  default <R extends T> Result<T> orElse(
-      Predicate<? super Throwable> failurePredicate, R defaultValue) {
-    return !isOk() && failurePredicate.test(failure()) ? ofValue(defaultValue) : this;
-  }
-
-  /**
-   * Returns a {@code Result} whose value is either this result's value or the value provided by a
-   * {@link Task} if this result is failed.
-   */
-  default <X extends Throwable> Result<T> orElseGet(Task<? extends T, X> valueTask) throws X {
-    return !isOk() ? ofValue(valueTask.run()) : this;
-  }
-
-  /**
-   * Returns a {@code Result} whose value is either this result's value or the value provided by a
-   * {@link Task} if this result is failed with a {@link Throwable} that is an instance of a
-   * specific {@link Class}.
-   *
-   * <p>If this result is failed with a failure of a different {@code Class}, this result is
-   * returned unchanged.
-   */
-  default <X extends Throwable> Result<T> orElseGet(
-      Class<? extends Throwable> failureClass, Task<? extends T, X> valueTask) throws X {
-    return !isOk() && failureClass.isInstance(failure()) ? ofValue(valueTask.run()) : this;
-  }
-
-  /**
-   * Returns a {@code Result} whose value is either this result's value or the value provided by a
-   * {@link Task} if this result is failed with a {@link Throwable} that matches a {@link
-   * Predicate}.
-   *
-   * <p>If this result is failed and the {@code Predicate} does not match the failure, this result
-   * is returned unchanged.
-   */
-  default <X extends Throwable> Result<T> orElseGet(
-      Predicate<? super Throwable> failurePredicate, Task<? extends T, X> valueTask) throws X {
-    return !isOk() && failurePredicate.test(failure()) ? ofValue(valueTask.run()) : this;
-  }
-
-  /**
-   * Returns a {@code Result} whose value is either this result's value or the {@code Result}
-   * returned by {@link Strand#awaitResult()} after running a {@link Task} with {@link
-   * Strands#async(Task)}.
-   *
-   * <p>This is a convenience for performing an async operation as part of a {@link
-   * #orElseGet(Task)} call:
-   *
-   * <pre>{@code
-   * result.orElseAsync(task)
-   * }</pre>
-   *
-   * <p>Is equivalent to:
-   *
-   * <pre>{@code
-   * result.orElseGet(() -> async(task).await())
-   * }</pre>
-   *
-   * @throws InterruptedException if the current thread was interrupted while waiting for the Strand
-   *     to complete
-   */
-  default Result<T> orElseAsync(Task<T, ? extends Throwable> task) throws InterruptedException {
-    return orElseAsync(task, Duration.ZERO);
-  }
-
-  /**
-   * Returns a {@code Result} whose value is either this result's value or the {@code Result}
-   * returned by {@link Strand#awaitResult(Duration)} after running an {@link Task} with {@link
-   * Strands#async(Task)}.
-   *
-   * <p>This is a convenience for performing an async operation as part of a {@link
-   * #orElseGet(Task)} call:
-   *
-   * <pre>{@code
-   * result.orElseAsync(task, timeout)
-   * }</pre>
-   *
-   * <p>Is equivalent to:
-   *
-   * <pre>{@code
-   * result.orElseGet(() -> async(task).await(timeout))
-   * }</pre>
-   *
-   * @param timeout the maximum duration to wait for the Strand's task to complete, {@link
-   *     Duration#ZERO} indicates there is no timeout and behaves the same as calling {@link
-   *     #orElseAsync(Task)}
-   * @throws InterruptedException if the current thread was interrupted while waiting for the Strand
-   *     to complete
-   */
-  default Result<T> orElseAsync(Task<T, ? extends Throwable> task, Duration timeout)
-      throws InterruptedException {
-    return !isOk() ? Strands.async(task).awaitResult(timeout) : this;
-  }
-
-  /**
-   * Returns a {@code Result} whose value is either this result's value or the {@code Result}
-   * returned by {@link Strand#awaitResult()} after adapting a {@link Future} with {@link
-   * Strands#toStrand(Future)}.
-   *
-   * <p>This is a convenience for performing an async operation as part of a {@link
-   * #orElseGet(Task)} call:
-   *
-   * <pre>{@code
-   * result.orElseAsync(future)
-   * }</pre>
-   *
-   * <p>Is equivalent to:
-   *
-   * <pre>{@code
-   * result.orElseGet(() -> toStrand(future).await())
-   * }</pre>
-   *
-   * @throws InterruptedException if the current thread was interrupted while waiting for the Strand
-   *     to complete
-   */
-  default Result<T> orElseAsync(Future<T> future) throws InterruptedException {
-    return orElseAsync(future, Duration.ZERO);
-  }
-
-  /**
-   * Returns a {@code Result} whose value is either this result's value or the {@code Result}
-   * returned by {@link Strand#awaitResult(Duration)} after adapting a {@link Future} with {@link
-   * Strands#toStrand(Future)}.
-   *
-   * <p>This is a convenience for performing an async operation as part of a {@link
-   * #orElseGet(Task)} call:
-   *
-   * <pre>{@code
-   * result.orElseAsync(future, timeout)
-   * }</pre>
-   *
-   * <p>Is equivalent to:
-   *
-   * <pre>{@code
-   * result.orElseGet(() -> toStrand(future).await(timeout))
-   * }</pre>
-   *
-   * @param timeout the maximum duration to wait for the Strand's task to complete, {@link
-   *     Duration#ZERO} indicates there is no timeout and behaves the same as calling {@link
-   *     #orElseAsync(Future)}
-   * @throws InterruptedException if the current thread was interrupted while waiting for the Strand
-   *     to complete
-   */
-  default Result<T> orElseAsync(Future<T> future, Duration timeout) throws InterruptedException {
-    return !isOk() ? Strands.toStrand(future).awaitResult(timeout) : this;
-  }
-
-  /**
-   * Returns a {@code Result} whose value is either this result's value or the {@code Result}
-   * returned by {@link Strand#awaitResult()} after running an {@link Task} with {@link
-   * Strands#async(Task)} if this result is failed with a {@link Throwable} that is an instance of a
-   * specific {@link Class}.
-   *
-   * <p>This is a convenience for performing an async operation as part of a {@link
-   * #orElseGet(Class, Task)} call:
-   *
-   * <pre>{@code
-   * result.orElseAsync(SomeException.class, task)
-   * }</pre>
-   *
-   * <p>Is equivalent to:
-   *
-   * <pre>{@code
-   * result.orElseGet(SomeException.class, () -> async(task).await())
-   * }</pre>
-   *
-   * <p>If this result is failed with a failure of a different {@code Class}, this result is
-   * returned unchanged.
-   *
-   * @throws InterruptedException if the current thread was interrupted while waiting for the Strand
-   *     to complete
-   */
-  default Result<T> orElseAsync(
-      Class<? extends Throwable> failureClass, Task<T, ? extends Throwable> task)
-      throws InterruptedException {
-    return orElseAsync(failureClass, task, Duration.ZERO);
-  }
-
-  /**
-   * Returns a {@code Result} whose value is either this result's value or the {@code Result}
-   * returned by {@link Strand#awaitResult(Duration)} after running an {@link Task} with {@link
-   * Strands#async(Task)} if this result is failed with a {@link Throwable} that is an instance of a
-   * specific {@link Class}.
-   *
-   * <p>This is a convenience for performing an async operation as part of a {@link
-   * #orElseGet(Class, Task)} call:
-   *
-   * <pre>{@code
-   * result.orElseAsync(SomeException.class, task, timeout)
-   * }</pre>
-   *
-   * <p>Is equivalent to:
-   *
-   * <pre>{@code
-   * result.orElseGet(SomeException.class, () -> async(task).await(timeout))
-   * }</pre>
-   *
-   * <p>If this result is failed with a failure of a different {@code Class}, this result is
-   * returned unchanged.
-   *
-   * @param timeout the maximum duration to wait for the Strand's task to complete, {@link
-   *     Duration#ZERO} indicates there is no timeout and behaves the same as calling {@link
-   *     #orElseAsync(Class, Task)}
-   * @throws InterruptedException if the current thread was interrupted while waiting for the Strand
-   *     to complete
-   */
-  default Result<T> orElseAsync(
-      Class<? extends Throwable> failureClass, Task<T, ? extends Throwable> task, Duration timeout)
-      throws InterruptedException {
-    return !isOk() && failureClass.isInstance(failure())
-        ? Strands.async(task).awaitResult(timeout)
-        : this;
-  }
-
-  /**
-   * Returns a {@code Result} whose value is either this result's value or the {@code Result}
-   * returned by {@link Strand#awaitResult()} after adapting a {@link Future} with {@link
-   * Strands#toStrand(Future)} if this result is failed with a {@link Throwable} that is an instance
-   * of a specific {@link Class}.
-   *
-   * <p>This is a convenience for performing an async operation as part of a {@link
-   * #orElseGet(Class, Task)} call:
-   *
-   * <pre>{@code
-   * result.orElseAsync(SomeException.class, future)
-   * }</pre>
-   *
-   * <p>Is equivalent to:
-   *
-   * <pre>{@code
-   * result.orElseGet(SomeException.class, () -> toStrand(future).await())
-   * }</pre>
-   *
-   * <p>If this result is failed with a failure of a different {@code Class}, this result is
-   * returned unchanged.
-   *
-   * @throws InterruptedException if the current thread was interrupted while waiting for the Strand
-   *     to complete
-   */
-  default Result<T> orElseAsync(Class<? extends Throwable> failureClass, Future<T> future)
-      throws InterruptedException {
-    return orElseAsync(failureClass, future, Duration.ZERO);
-  }
-
-  /**
-   * Returns a {@code Result} whose value is either this result's value or the {@code Result}
-   * returned by {@link Strand#awaitResult(Duration)} after adapting a {@link Future} with {@link
-   * Strands#toStrand(Future)} if this result is failed with a {@link Throwable} that is an instance
-   * of a specific {@link Class}.
-   *
-   * <p>This is a convenience for performing an async operation as part of a {@link
-   * #orElseGet(Class, Task)} call:
-   *
-   * <pre>{@code
-   * result.orElseAsync(SomeException.class, future, timeout)
-   * }</pre>
-   *
-   * <p>Is equivalent to:
-   *
-   * <pre>{@code
-   * result.orElseGet(SomeException.class, () -> toStrand(future).await(timeout))
-   * }</pre>
-   *
-   * <p>If this result is failed with a failure of a different {@code Class}, this result is
-   * returned unchanged.
-   *
-   * @param timeout the maximum duration to wait for the Strand's task to complete, {@link
-   *     Duration#ZERO} indicates there is no timeout and behaves the same as calling {@link
-   *     #orElseAsync(Class, Future)}
-   * @throws InterruptedException if the current thread was interrupted while waiting for the Strand
-   *     to complete
-   */
-  default Result<T> orElseAsync(
-      Class<? extends Throwable> failureClass, Future<T> future, Duration timeout)
-      throws InterruptedException {
-    return !isOk() && failureClass.isInstance(failure())
-        ? Strands.toStrand(future).awaitResult(timeout)
-        : this;
-  }
-
-  /**
-   * Returns a {@code Result} whose value is either this result's value or the {@code Result}
-   * returned by {@link Strand#awaitResult()} after running an {@link Task} with {@link
-   * Strands#async(Task)} if this result is failed with a {@link Throwable} that matches a {@link
-   * Predicate}.
-   *
-   * <p>This is a convenience for performing an async operation as part of a {@link
-   * #orElseGet(Predicate, Task)} call:
-   *
-   * <pre>{@code
-   * result.orElseAsync(predicate, task)
-   * }</pre>
-   *
-   * <p>Is equivalent to:
-   *
-   * <pre>{@code
-   * result.orElseGet(predicate, () -> async(task).await())
-   * }</pre>
-   *
-   * <p>If this result is failed and the {@code Predicate} does not match the failure, this result
-   * is returned unchanged.
-   *
-   * @throws InterruptedException if the current thread was interrupted while waiting for the Strand
-   *     to complete
-   */
-  default Result<T> orElseAsync(
-      Predicate<? super Throwable> failurePredicate, Task<T, ? extends Throwable> task)
-      throws InterruptedException {
-    return orElseAsync(failurePredicate, task, Duration.ZERO);
-  }
-
-  /**
-   * Returns a {@code Result} whose value is either this result's value or the {@code Result}
-   * returned by {@link Strand#awaitResult(Duration)} after running an {@link Task} with {@link
-   * Strands#async(Task)} if this result is failed with a {@link Throwable} that matches a {@link
-   * Predicate}.
-   *
-   * <p>This is a convenience for performing an async operation as part of a {@link
-   * #orElseGet(Predicate, Task)} call:
-   *
-   * <pre>{@code
-   * result.orElseAsync(predicate, task, timeout)
-   * }</pre>
-   *
-   * <p>Is equivalent to:
-   *
-   * <pre>{@code
-   * result.orElseGet(predicate, () -> async(task).await(timeout))
-   * }</pre>
-   *
-   * <p>If this result is failed and the {@code Predicate} does not match the failure, this result
-   * is returned unchanged.
-   *
-   * @param timeout the maximum duration to wait for the Strand's task to complete, {@link
-   *     Duration#ZERO} indicates there is no timeout and behaves the same as calling {@link
-   *     #orElseAsync(Predicate, Task)}
-   * @throws InterruptedException if the current thread was interrupted while waiting for the Strand
-   *     to complete
-   */
-  default Result<T> orElseAsync(
-      Predicate<? super Throwable> failurePredicate,
-      Task<T, ? extends Throwable> task,
-      Duration timeout)
-      throws InterruptedException {
-    return !isOk() && failurePredicate.test(failure())
-        ? Strands.async(task).awaitResult(timeout)
-        : this;
-  }
-
-  /**
-   * Returns a {@code Result} whose value is either this result's value or the {@code Result}
-   * returned by {@link Strand#awaitResult()} after adapting a {@link Future} with {@link
-   * Strands#toStrand(Future)} if this result is failed with a {@link Throwable} that matches a
-   * {@link Predicate}.
-   *
-   * <p>This is a convenience for performing an async operation as part of a {@link
-   * #orElseGet(Predicate, Task)} call:
-   *
-   * <pre>{@code
-   * result.orElseAsync(predicate, future)
-   * }</pre>
-   *
-   * <p>Is equivalent to:
-   *
-   * <pre>{@code
-   * result.orElseGet(predicate, () -> toStrand(future).await())
-   * }</pre>
-   *
-   * <p>If this result is failed and the {@code Predicate} does not match the failure, this result
-   * is returned unchanged.
-   *
-   * @throws InterruptedException if the current thread was interrupted while waiting for the Strand
-   *     to complete
-   */
-  default Result<T> orElseAsync(Predicate<? super Throwable> failurePredicate, Future<T> future)
-      throws InterruptedException {
-    return orElseAsync(failurePredicate, future, Duration.ZERO);
-  }
-
-  /**
-   * Returns a {@code Result} whose value is either this result's value or the {@code Result}
-   * returned by {@link Strand#awaitResult(Duration)} after adapting a {@link Future} with {@link
-   * Strands#toStrand(Future)} if this result is failed with a {@link Throwable} that matches a
-   * {@link Predicate}.
-   *
-   * <p>This is a convenience for performing an async operation as part of a {@link
-   * #orElseGet(Predicate, Task)} call:
-   *
-   * <pre>{@code
-   * result.orElseAsync(predicate, future, timeout)
-   * }</pre>
-   *
-   * <p>Is equivalent to:
-   *
-   * <pre>{@code
-   * result.orElseGet(predicate, () -> toStrand(future).await(timeout))
-   * }</pre>
-   *
-   * <p>If this result is failed and the {@code Predicate} does not match the failure, this result
-   * is returned unchanged.
-   *
-   * @param timeout the maximum duration to wait for the Strand's task to complete, {@link
-   *     Duration#ZERO} indicates there is no timeout and behaves the same as calling {@link
-   *     #orElseAsync(Predicate, Future)}
-   * @throws InterruptedException if the current thread was interrupted while waiting for the Strand
-   *     to complete
-   */
-  default Result<T> orElseAsync(
-      Predicate<? super Throwable> failurePredicate, Future<T> future, Duration timeout)
-      throws InterruptedException {
-    return !isOk() && failurePredicate.test(failure())
-        ? Strands.toStrand(future).awaitResult(timeout)
-        : this;
-  }
-
-  /**
-   * Returns a {@code Result} whose value is the result of applying a {@link Transform} to this
-   * result's value.
-   *
-   * <p>If this result is failed, this result is returned unchanged, albeit cast to the result type.
-   */
-  default <R extends @Nullable Object, X extends Throwable> Result<R> map(
-      Transform<? super T, ? extends R, X> valueTransform) throws X {
-    return isOk() ? ofValue(valueTransform.apply(value())) : ofFailure(failure());
-  }
-
-  /**
-   * Returns a {@code Result} returned by {@link Strand#awaitResult()} whose value is the result of
-   * applying a {@link Transform} to this result's value run with {@link Strands#async(Task)}.
-   *
-   * <p>This is a convenience for performing an async operation as part of a {@link #map(Transform)}
-   * call:
-   *
-   * <pre>{@code
-   * result.mapAsync(transform)
-   * }</pre>
-   *
-   * <p>Is equivalent to:
-   *
-   * <pre>{@code
-   * result.map(v -> async(() -> transform.apply(v)).await())
-   * }</pre>
-   *
-   * <p>If this result is failed, this result is returned unchanged, albeit cast to the result type.
-   *
-   * @throws InterruptedException if the current thread was interrupted while waiting for the Strand
-   *     to complete
-   */
-  default <R extends @Nullable Object> Result<R> mapAsync(
-      Transform<? super T, ? extends R, ? extends Throwable> valueTransform)
-      throws InterruptedException {
-    return isOk()
-        ? Strands.<R>async(() -> valueTransform.apply(value())).awaitResult()
-        : ofFailure(failure());
-  }
-
-  /**
-   * Returns a {@code Result} returned by {@link Strand#awaitResult(Duration)} whose value is the
-   * result of applying a {@link Transform} to this result's value run with {@link
-   * Strands#async(Task)}.
-   *
-   * <p>This is a convenience for performing an async operation as part of a {@link #map(Transform)}
-   * call:
-   *
-   * <pre>{@code
-   * result.mapAsync(transform, timeout)
-   * }</pre>
-   *
-   * <p>Is equivalent to:
-   *
-   * <pre>{@code
-   * result.map(v -> async(() -> transform.apply(v)).await(timeout))
-   * }</pre>
-   *
-   * <p>If this result is failed, this result is returned unchanged, albeit cast to the result type.
-   *
-   * @param timeout the maximum duration to wait for the Strand's task to complete, {@link
-   *     Duration#ZERO} indicates there is no timeout and behaves the same as calling {@link
-   *     #mapAsync(Transform)}
-   * @throws InterruptedException if the current thread was interrupted while waiting for the Strand
-   *     to complete
-   */
-  default <R extends @Nullable Object> Result<R> mapAsync(
-      Transform<? super T, ? extends R, ? extends Throwable> valueTransform, Duration timeout)
-      throws InterruptedException {
-    return isOk()
-        ? Strands.<R>async(() -> valueTransform.apply(value())).awaitResult(timeout)
-        : ofFailure(failure());
-  }
-
-  /**
-   * Returns a {@code Result} whose value is the result of applying a {@link Transform} that returns
-   * a {@code Result} to this result's value.
-   *
-   * <p>If this result is failed, this result is returned unchanged.
-   */
-  @SuppressWarnings("unchecked")
-  default <R extends @Nullable Object, X extends Throwable> Result<R> flatMap(
-      Transform<? super T, Result<R>, X> valueTransform) throws X {
-    return isOk() ? valueTransform.apply(value()) : (Result<R>) this;
-  }
-
-  /**
-   * Returns a {@code Result} whose value is the result of applying a {@link Transform} that returns
-   * a {@code Result} to this result's value run with {@link Strands#async(Task)}.
-   *
-   * <p>If this result is failed, this result is returned unchanged.
-   *
-   * @throws InterruptedException if the current thread was interrupted while waiting for the Strand
-   *     to complete
-   */
-  @SuppressWarnings("unchecked")
-  default <R extends @Nullable Object> Result<R> flatMapAsync(
-      Transform<? super T, Result<R>, ? extends Throwable> valueTransform)
-      throws InterruptedException {
-    if (!isOk()) {
-      return (Result<R>) this;
-    }
-    Result<Result<R>> nested =
-        Strands.<Result<R>>async(() -> valueTransform.apply(value())).awaitResult();
-    return nested.isOk() ? nested.value() : (Result<R>) ofFailure(nested.failure());
-  }
-
-  /**
-   * Returns a {@code Result} whose value is the result of applying a {@link Transform} to this
-   * result's value or {@code defaultValue} if this result is failed.
-   */
-  default <R extends @Nullable Object, D extends R, X extends Throwable> Result<R> mapOrDefault(
-      Transform<? super T, ? extends R, X> valueTransform, D defaultValue) throws X {
-    return isOk() ? ofValue(valueTransform.apply(value())) : ofValue(defaultValue);
-  }
-
-  /**
-   * Returns a {@code Result} whose value is the result of applying a {@link Transform} to this
-   * result's value or the value returned by a {@link Task} if this result is failed.
-   */
-  default <R extends @Nullable Object, X extends Throwable, Y extends Throwable>
-      Result<R> mapOrElse(
-          Transform<? super T, ? extends R, X> valueTransform, Task<? extends R, Y> valueTask)
-          throws X, Y {
-    return isOk() ? ofValue(valueTransform.apply(value())) : ofValue(valueTask.run());
-  }
-
-  /**
-   * Returns this result or throws the result of applying a {@link Function} to this result's
-   * failure.
-   *
-   * <p>If this result is not failed, this result is returned unchanged.
-   */
-  @CanIgnoreReturnValue
-  default <X extends Throwable> Result<T> orElseThrow(
-      Function<? super Throwable, X> failureTransform) throws X {
-    if (!isOk()) {
-      throw failureTransform.apply(failure());
-    }
-    return this;
-  }
-
-  /**
-   * Returns this result or throws the result of applying a {@link Function} to this result's
-   * failure if the failure is an instance of a specific {@link Class}.
-   */
-  @CanIgnoreReturnValue
-  default <X extends Throwable> Result<T> orElseThrow(
-      Class<? extends Throwable> failureClass, Function<? super Throwable, X> failureTransform)
-      throws X {
-    if (isOk() || !failureClass.isInstance(failure())) {
-      return this;
-    }
-    throw failureTransform.apply(failure());
-  }
-
-  /**
-   * Returns this result or throws the result of applying a {@link Function} to this result's
-   * failure if the failure matches a {@link Predicate}.
-   */
-  @CanIgnoreReturnValue
-  default <X extends Throwable> Result<T> orElseThrow(
-      Predicate<? super Throwable> failurePredicate,
-      Function<? super Throwable, X> failureTransform)
-      throws X {
-    if (isOk() || !failurePredicate.test(failure())) {
-      return this;
-    }
-    throw failureTransform.apply(failure());
-  }
-
-  /** Returns a {@link Result} that is successful with the given value. */
-  static <T extends @Nullable Object> Result<T> ofValue(T value) {
-    return new Ok<>(value);
-  }
-
-  /** Returns a {@link Result} that is failed with the given {@link Throwable}. */
-  static <T extends @Nullable Object> Result<T> ofFailure(Throwable failure) {
-    return new Failed<T>(failure);
-  }
-
-  /** A {@link Result} that is successful with a value. */
-  static record Ok<T extends @Nullable Object>(T value) implements Result<T> {
+  /** A successful {@link Result} carrying a value (which may be {@code null}). */
+  record Ok<T extends @Nullable Object>(T value) implements Result<T> {
     @Override
     public boolean isOk() {
       return true;
@@ -724,18 +339,17 @@ public sealed interface Result<T extends @Nullable Object> permits Result.Ok, Re
     }
 
     @Override
-    public T value() {
-      return value;
-    }
-
-    @Override
     public Throwable failure() {
       throw new IllegalStateException("Result is not failed");
     }
   }
 
-  /** A {@link Result} that is failed with a {@link Throwable}. */
-  static record Failed<T extends @Nullable Object>(Throwable failure) implements Result<T> {
+  /** A failed {@link Result} carrying a non-null {@link Throwable}. */
+  record Failed<T extends @Nullable Object>(Throwable failure) implements Result<T> {
+    public Failed {
+      requireNonNull(failure);
+    }
+
     @Override
     public boolean isOk() {
       return false;
@@ -751,9 +365,15 @@ public sealed interface Result<T extends @Nullable Object> permits Result.Ok, Re
       throw new IllegalStateException("Result is not successful", failure);
     }
 
-    @Override
-    public Throwable failure() {
-      return failure;
+    /**
+     * Returns {@link #failure()} wrapped via {@link FailedTaskException#wrap(Throwable)}.
+     *
+     * <p>Intended for fallback arms of exhaustive {@code switch} expressions over {@link Result},
+     * matching {@link #get()}'s propagation contract: {@code case Result.Failed<?> f -> throw
+     * f.asWrappedException();}.
+     */
+    public FailedTaskException asWrappedException() {
+      return FailedTaskException.wrap(failure);
     }
   }
 }
