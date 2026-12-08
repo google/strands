@@ -31,7 +31,7 @@ documented in [`api-design.md`](../api-design.md), illustrative non-normative Ja
 ### `[ENV-HOOK-1]` Environment Hook Contracts
 
 Every Environment-supplied runtime hook (whether defined in this specification
-or in companion specifications such as `interop-spi.md`) must
+or in companion specifications such as [`interop-spi.md`](interop-spi.md)) must
 be thread-safe, **non-blocking** (must neither block carrier threads nor reach a
 **Suspension Point** per `[CORE-EXEC-2]`), and must not re-enter Strands
 (except non-cyclic ambient-tree discovery forwarding where explicitly permitted
@@ -132,7 +132,7 @@ Execution** (`[CORE-EXEC-6]`):
   execution. For deferred
   user-supplied Managed Execution submitted with a pre-captured **Logical
   Context Snapshot** (such as deferred interop child Strands or **Outcome-Less
-  Managed Execution** in `interop-spi.md`), Strands installs
+  Managed Execution** in [`interop-spi.md`](interop-spi.md)), Strands installs
   that snapshot strictly around the execution rather than capturing the
   submitting thread's ambient context. Non-propagating boundaries — inline
   lexical Child Scopes (`[CORE-SCOPE-5]`), bridged External Execution

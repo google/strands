@@ -3,7 +3,7 @@
 This document specifies how the domain concepts and normative invariants in
 [`spec/core.md`](spec/core.md), `spec/composition.md`,
 [`spec/environment.md`](spec/environment.md),
-`spec/interop-spi.md`,
+[`spec/interop-spi.md`](spec/interop-spi.md),
 `spec/streams.md`, and `spec/testing.md`
 map onto concrete Java types, method signatures, exception contracts, and
 configuration hooks in Strands. Illustrative non-normative Java snippets for the
@@ -27,7 +27,7 @@ tier:
 
 1. **Foundation** ([`core.md`](spec/core.md),
    [`environment.md`](spec/environment.md),
-   `interop-spi.md` — Execution Trees, Scopes, Strands,
+   [`interop-spi.md`](spec/interop-spi.md) — Execution Trees, Scopes, Strands,
    Outcomes, Environment hooks, and Cross-Runtime Interop SPI) → Java surface:
    `Strands`, `Strand<T>`, `StrandsFuture<T>`, `Result<T>`, `Environment`,
    `EventListener`, `TimingMode`, `ContextPropagationOperator`, and
@@ -131,7 +131,7 @@ Ordered from everyday application APIs to specialized hooks and interop SPI:
 | **§7. Streams & Gatherers** | `StrandStreams`, `Emitter<T>`, `EmitterStreamConfig`, `StrandGatherers`, `GathererConfig` | `spec/streams.md` |
 | **§8. JUnit 4 Testing Harness** | `StrandsRule` (`@StrandsRule.InStrand`), `StrandsRuleConfig`, `StrandsAsserts` | `spec/testing.md` |
 | **§9. Environment & Hooks** | `Environment`, `EnvironmentOverlayConfig`, `EnvironmentProvider`, `ContextPropagationOperator`, `EventListener`, `TimingMode` | [`spec/environment.md`](spec/environment.md) |
-| **§10. Cross-Runtime Interop SPI** | `StrandsInterop` (`ScopeHandle`, `ExecutionTreeHandle`, `Attachment`, `AttachmentFactory`) | `spec/interop-spi.md` |
+| **§10. Cross-Runtime Interop SPI** | `StrandsInterop` (`ScopeHandle`, `ExecutionTreeHandle`, `Attachment`, `AttachmentFactory`) | [`spec/interop-spi.md`](spec/interop-spi.md) |
 
 ---
 
@@ -753,3 +753,127 @@ handles. `UnhandledExceptionHandler.DEFAULT` validates non-null `source` and
 `Thread.currentThread().getUncaughtExceptionHandler()` (falling back to
 `Thread.getDefaultUncaughtExceptionHandler()`, or `System.err` if null).
 
+---
+
+## 10. Cross-Runtime Interoperability SPI (`StrandsInterop`)
+
+`StrandsInterop` consolidates cross-runtime interoperability into **two
+thread-safe handles** (`ScopeHandle` and `ExecutionTreeHandle`), pure read-only
+out-of-Scope ambient discovery, and tree-owned **Companion Attachments**
+(following §1.2 #5–#6's refusal and validation rules).
+
+### 10.1 Scope-Bound Handle (`ScopeHandle`, `[INTEROP-SPI-SCOPE-1]`)
+
+```java
+@ThreadSafe
+public final class StrandsInterop {
+  public static Optional<ScopeHandle> tryCaptureOpenScopeHandle();
+
+  @ThreadSafe
+  public static final class ScopeHandle {
+    public <T extends @Nullable Object> Optional<StrandsFuture<T>> tryAsync(
+        Task<T, ? extends Throwable> task);
+    @CanIgnoreReturnValue
+    public boolean tryDispatch(Runnable slice);
+  }
+}
+```
+
+* **`tryCaptureOpenScopeHandle()`**: Returns `Optional.empty()` when called
+  out-of-Scope or inside a *Shutting Down* Scope; otherwise captures the
+  current *Open* Scope together with a reusable Logical Context Snapshot.
+* **`tryAsync(Task)`**: Spawns a `Cancel and Discard`, Uniformly Undelivered
+  Child Strand in the captured Scope and returns a unified
+  `Optional<StrandsFuture<T>>` (or `Optional.empty()` once the Scope enters
+  *Shutting Down*).
+* **`tryDispatch(Runnable)`**: Schedules a Raw Continuation Slice in the
+  captured Scope (returning `false` once *Shutting Down*; non-absorbed throws
+  escalate as `UNHANDLED_CONTINUATION_SLICE_FAILURE`).
+
+### 10.2 Execution-Tree Handle, Environment Lookup & Ambient Discovery
+
+Covers `[INTEROP-SPI-TOPLEVEL-1]`, `[INTEROP-SPI-PAIRED-1]`, and
+`[INTEROP-SPI-DISCOVERY-1]`:
+
+```java
+// On StrandsInterop:
+public static Optional<ExecutionTreeHandle> findCurrentExecutionTreeHandle();
+public static Optional<Environment> findCurrentEnvironment();
+public static Optional<ExecutionTreeHandle> ambientExecutionTree();
+public static Optional<ExecutionTreeHandle> ambientExecutionTree(
+    Environment environment);
+
+@ThreadSafe
+public static final class ExecutionTreeHandle {
+  public <T extends @Nullable Object> Optional<StrandsFuture<T>>
+      tryRunIndependentTopLevelScope(Task<T, ? extends Throwable> task);
+  @CanIgnoreReturnValue
+  public boolean tryExecuteOnTaskScheduler(Runnable turn);
+}
+```
+
+* **In-Scope Lookups (`findCurrentExecutionTreeHandle`,
+  `findCurrentEnvironment`)**: Pure O(1) read-only lookups accepting **any**
+  current Scope (including an inner *Shutting Down* Child Scope) and returning
+  `Optional.empty()` out-of-Scope. `findCurrentExecutionTreeHandle()` is
+  Snapshot-free; `findCurrentEnvironment()` returns the current Scope's
+  immutable `Environment` (enabling
+  `findCurrentEnvironment().orElseGet(Environment::defaultEnvironment)` for
+  nested overlays or attachment factories).
+* **Out-of-Scope Ambient Discovery (`ambientExecutionTree([Environment])`)**:
+  Rejects `null` `environment` with `NullPointerException` before checking Scope
+  state (§1.2 #6), throws `IllegalStateException` if called while
+  `Strands.inScope() == true` (before consulting `environment` or resolving
+  `[ENV-DEFAULT-2]` on the 0-arg overload), then delegates to `protected
+  Environment.findAmbientExecutionTree()`, returning `Optional.empty()` when no
+  ambient Execution Tree is bound.
+* **`ExecutionTreeHandle` Submissions**:
+  * `tryRunIndependentTopLevelScope(Task)` opens a peer Independent Top-Level
+    Scope returning `Optional<StrandsFuture<T>>`, or `Optional.empty()` before
+    initial launch commits (`[INTEROP-SPI-ATTACH-1]`) or once *Terminated*.
+  * `tryExecuteOnTaskScheduler(Runnable)` conditionally enqueues an unscoped
+    Permit-Sharing Callback Turn serialized on the tree's Single-Execution
+    Permit, returning `false` before initial launch commits
+    (`[INTEROP-SPI-ATTACH-1]`) or once *Terminated* (see
+    `[INTEROP-SPI-PAIRED-1]` and `architecture.md`).
+
+### 10.3 Tree-Owned Companion Attachments (`[INTEROP-SPI-ATTACH-1]`)
+
+```java
+// On StrandsInterop:
+@ThreadSafe
+public interface Attachment extends AutoCloseable {}
+
+@FunctionalInterface
+@ThreadSafe
+public interface AttachmentFactory {
+  @Nullable Attachment create(ExecutionTreeHandle treeHandle);
+}
+
+public static Environment withAttachmentFactory(
+    Environment base, AttachmentFactory factory);
+public static void registerDefaultAttachmentFactory(
+    String frameworkId, @Nullable AttachmentFactory factory);
+public static @Nullable Attachment currentAttachment();
+```
+
+* **Registration**: `withAttachmentFactory(base, factory)` attaches a reusable
+  per-tree factory to `base` (unconditionally shadowing the process-wide
+  default; stacking replaces any inner factory on `base`,
+  `Environment.configureOverlay()` forwards the configured factory
+  automatically, while custom cross-package delegating `Environment` subclasses
+  do not inherit `base`'s factory — apply `withAttachmentFactory` outermost or
+  use `Environment.configureOverlay()`).
+  `registerDefaultAttachmentFactory(frameworkId, factory)` registers a
+  process-wide default for newly started trees (passing `null` clears and
+  releases the claim; throwing `NullPointerException` on `null` `frameworkId`,
+  `IllegalArgumentException` on blank `frameworkId`, and
+  `IllegalStateException` when registering or clearing under a distinct
+  `frameworkId` while claimed).
+* **Lookup & Lifecycle**: `currentAttachment()` returns the current Execution
+  Tree's attachment (or `null` if none was created) from any current Scope,
+  throwing `IllegalStateException` outside any Scope so *"out-of-Scope"* stays
+  distinct from *"no attachment"*. Attachments are bound 1:1 to their Execution
+  Tree and closed at most once (`[INTEROP-SPI-ATTACH-1]`; post-launch teardown
+  close failures escalate as `COMPANION_ATTACHMENT_CLOSE_FAILURE`, whereas
+  synchronous launch-failure rollback attaches close failures as suppressed).
