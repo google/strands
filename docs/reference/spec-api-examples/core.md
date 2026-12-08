@@ -127,8 +127,9 @@ Strands.scope(() -> {
   Strand<String> slowWork = Strands.async(this::fetchSlowReport)
       .onScopeExitAwaitAndReport();
 
-  // Body runs normally even if the launched Strand already failed (non-eager).
-  return "done";
+  // Suspension Point yields the permit; body runs normally even if the
+  // launched Strand already failed (non-eager).
+  return fetchMainResponse();
   // On normal Scope exit: Normal-Exit Policy Actions fail fast on the failed
   // launched Strand (throws FailedTaskException(IOException)), immediately
   // aborting to Scope Shutdown which interrupts and joins slowWork.
@@ -148,8 +149,9 @@ Strands.scope(() -> {
     }
   }).onScopeExitCancelAndDiscard();
 
-  // Assume the cache-warming Strand is still running when the Scope returns:
-  return "response";
+  // Suspension Point yields the permit so warmCache() starts (and is still
+  // running when the Scope returns):
+  return handleRequest();
 });
 
 // 4. Monotonic Scope-Exit Policy lattice (Unassigned -> Await and Report ->
@@ -181,8 +183,9 @@ try {
     }).onScopeExitCancelAndDiscard();
     Strand<String> inFlight = Strands.async(this::fetchSlowReport);
 
-    // Assume unassignedFail and discardedFail have already failed while inFlight
-    // is still running when the primary body throws:
+    // Suspension Point yields the permit; assume unassignedFail and
+    // discardedFail have failed while inFlight is still running before throw:
+    doSuspendingWork();
     throw new IllegalStateException("body-failed");
     // Scope Shutdown transitions the closing Scope to Shutting Down (rejecting
     // further instantiation on it) and transitions inFlight ->
@@ -210,13 +213,13 @@ Strands.concurrent(() -> {
       assert lock.isHeldByCurrentThread();
       // Downward visibility lets the Child Scope observe and await ancestor 'outerWork':
       assert outerWork.observeResultNow().isEmpty();
-      Strands.async(outerWork::await); // Child waiter is cancelled by Child Scope Shutdown
+      Strands.async(outerWork::await); // Child waiter is stopped by Child Scope Shutdown (SCOPE_SHUTDOWN)
       throw new IOException("child-checked-error");
     }));
   } finally {
     lock.unlock();
   }
-  // Teardown Isolation: Child Scope Shutdown cancelled the inner waiter, NOT 'outerWork':
+  // Teardown Isolation: Child Scope Shutdown stopped the inner waiter, NOT 'outerWork':
   return outerWork.await();
 }).get();
 ```
@@ -288,7 +291,8 @@ Strand<@Nullable Void> unwinding = Strands.async(() -> {
   }
   return null;
 });
-// Assume 'unwinding' is currently RUNNING inside its try-block:
+// Suspension Point yields the permit; assume 'unwinding' is RUNNING inside its try-block:
+doSuspendingWork();
 unwinding.cancel(); // Non-blocking. Returns immediately (policy -> Cancel and Discard).
 // observeResultNow() returns Optional.empty() until finally completes.
 Result<@Nullable Void> finalOutcome = unwinding.awaitResult(); // Joins until Terminal.
@@ -431,7 +435,8 @@ Strand<@Nullable Void> waiter = Strands.async(() -> {
   return null;
 });
 
-// Assume 'waiter' is parked inside target.await() when cancelled:
+// Suspension Point yields the permit; assume 'waiter' is parked inside target.await():
+doSuspendingWork();
 waiter.cancel();
 waiter.awaitResult();
 assert waiter.state() == Strand.State.CANCELLED;
@@ -467,8 +472,8 @@ try {
 ### `[CORE-FAIL-3]` Containerized Pure `Result<T>` Combinators, `runCatching` & `get*` Terminals
 
 ```java
-// Result.runCatching captures failures into Result.Failed while NEVER swallowing
-// InterruptedException (propagating cancellation directly):
+// Result.runCatching captures failures into Result.Failed (stripping outer
+// FailedTaskException wrappers) while rethrowing direct InterruptedException:
 Result<String> local = Result.runCatching(() -> parsePayload(rawBytes));
 String recovered = local
     .ifOk(v -> recordSuccess(v))
@@ -508,7 +513,8 @@ Strand<String> cancelling = Strands.async(() -> {
     return awaitBackendStream(); // Throws InterruptedException when cancelled (absorbed)
   }
 });
-// Assume 'cancelling' is running inside its try-block when cancelled:
+// Suspension Point yields the permit; assume 'cancelling' is running inside its try-block:
+doSuspendingWork();
 cancelling.cancel();
 Result<String> r = cancelling.awaitResult();
 assert cancelling.state() == Strand.State.CANCELLED;
@@ -542,12 +548,9 @@ conformance tests rather than inline user-facing code snippets:
   *Terminated* publication (individual observables are illustrated across
   `core.md` and [`environment.md`](environment.md)).
 * **`[CORE-SCOPE-2]` Bounded Runtime Retention:** Releasing runtime tracking
-  references to Terminal Strands with no remaining Scope-exit obligation
-  (Delivered, `Await and Report` in *Succeeded* excluding undelivered
-  `[CORE-STRAND-5]` cancellation shields whose target still has a Scope-exit
-  obligation when settled, or `Cancel and Discard` with no Reportable
-  Failure(s) per `[CORE-FAIL-4]`) before Scope close, and to completed
-  Top-Level Scopes before Execution Tree termination.
+  references to Terminal Strands with no remaining Scope-exit obligation before
+  Scope close, and to completed Top-Level Scopes before Execution Tree
+  termination.
 * **`[CORE-SCOPE-4]` Part 1 #3 Uninterruptible Exit Join interrupt deferral:**
-  Deferring and restoring an external caller's thread interrupt across
-  uninterruptible Scope Exit Join until all child Strands settle.
+  Deferring and restoring a thread interrupt on the Scope's Virtual Thread
+  across uninterruptible Scope Exit Join until all child Strands settle.

@@ -107,9 +107,12 @@ Across all public types and factory classes (`Strands`, `StrandCompositions`,
 8. **PECS Inputs, Wildcard-Free Payload Returns**: Input parameters accept
    covariant/contravariant wildcards (`Strand<? extends T>`,
    `Transform<? super T, ? extends R, ?>`, `Supplier<? extends Environment>`),
-   while return types remain wildcard-free on payload and element types
-   (`Strand<List<T>>`, `Stream<Strand<T>>`, `Result<R>`), except JDK
-   `Gatherer<T, ?, R>`'s standard opaque accumulator state parameter `?`.
+   keeping type parameters invariant where needed for lambda/nullability
+   ergonomics (`Task`, `EmitterTask`) or to preserve a wildcard-free return
+   type (e.g., `Stream<Strand<T>>`). Return types remain wildcard-free on
+   payload and element types (`Strand<List<T>>`, `Stream<Strand<T>>`,
+   `Result<R>`), aside from JDK `Gatherer<T, ?, R>`'s opaque accumulator state
+   `?`.
 9. **Checked-Exception Functional Interfaces for User Work**: Task bodies and
    value transforms accept Strands's throwing functional interfaces (`Task`,
    `VoidTask`, `Transform`, `EmitterTask`) so checked exceptions compose without
@@ -210,9 +213,11 @@ public interface StrandsFuture<T extends @Nullable Object>
     fires at the same *Terminated* milestone as `ListenableFuture.addListener`,
     whereas on direct `cancel(...)` it waits until unwinding finishes and the
     backed execution reaches *Terminated* (or **Terminal** for
-    `ScopeHandle.tryAsync`) rather than firing immediately on cancel. (Cleanup
-    failure escalation after external cancel follows `[CORE-SCOPE-7]` and
-    `[CORE-FAIL-4]` #3.)
+    `ScopeHandle.tryAsync`) rather than firing immediately on cancel.
+    (Post-cancel cleanup escalation follows `[CORE-SCOPE-7]` and `[CORE-FAIL-4]`
+    #3 for Top-Level Scope handles, and `[INTEROP-SPI-SCOPE-1]` #1 /
+    `[CORE-SCOPE-4]` Part 2 on the captured Owning Scope for
+    `ScopeHandle.tryAsync` handles.)
 
 ### 2.2 Current Scope Affinity & Recipe vs. Instantiation: `Strands.inScope`
 
@@ -231,19 +236,9 @@ Down* (`[CORE-SCOPE-4]`) — throws `IllegalStateException`:
   `EmitterStreamConfig.fromEmitter(...)`, `StrandStreams.inCompletionOrder(...)`
 * Evaluating a `Stream` pipeline containing a `StrandGatherers` `Gatherer`
 
-`StrandsInterop.currentAttachment()` likewise throws `IllegalStateException`
-when `Strands.inScope() == false` (keeping *"out of Scope"* distinct from *"in
-Scope with no registered Attachment"*), but as a read-only Execution Tree lookup
-it accepts any current Scope (*Open* or *Shutting Down*). By contrast,
-`StrandsInterop`'s lifecycle-conditional capture and lookup
-methods (`tryCaptureOpenScopeHandle()`, `findCurrentExecutionTreeHandle()`, and
-`findCurrentEnvironment()`) return `Optional.empty()` rather than throwing when
-outside their required Scope state. Conversely,
-`StrandsInterop.ambientExecutionTree()` and
-`StrandsInterop.ambientExecutionTree(Environment)` are strictly out-of-Scope and
-throw `IllegalStateException` when `Strands.inScope() == true` before consulting
-the `Environment` or resolving `[ENV-DEFAULT-2]` (`[INTEROP-SPI-DISCOVERY-1]`).
-Stateless reusable recipes
+`StrandsInterop`'s Scope-affinity rules (read-only lookup, conditional
+`Optional.empty()` capture, and out-of-Scope-only ambient discovery) follow
+§1.2 #5 and §10. Stateless reusable recipes
 (`StrandStreams.configureEmittedStream()`, `StrandGatherers.configureGatherer()`,
 `Environment.configureOverlay()`, `StrandsRule.configureRule()`, and constructed
 `Gatherer` instances) hold no Scope at construction and may be created anywhere
@@ -271,9 +266,9 @@ choreography in `[CORE-SCOPE-4]`):
 
 | Policy | How Assigned | Normal Exit (if Undelivered) | Exceptional Exit (if Undelivered) |
 | :--- | :--- | :--- | :--- |
-| **`Unassigned`** *(default)* | Default on `async`, `toStrand`, `shield`, `StrandCompositions.*` | Cancelled by Scope Shutdown; escalates one `UndeliveredStrandOutcomeException` per Scope (`UNDELIVERED_STRAND_OUTCOME`) with reportable failures attached | Cancelled by Scope Shutdown; attaches reportable failure onto exiting failure |
-| **`Await and Report`** | `Strands.launch(VoidTask)` or `strand.onScopeExitAwaitAndReport()` | Fail-fast propagating await; first failure aborts normal exit via `FailedTaskException` | Cancelled by Scope Shutdown; attaches reportable failure onto exiting failure |
-| **`Cancel and Discard`** | `strand.onScopeExitCancelAndDiscard()`, `ScopeHandle.tryAsync`, or implicitly via `cancel()` / `*CancellingAfter` expiry | Cancelled after `Await and Report` Strands; primary Outcome discarded (unexpected cleanup failures escalate as `UNDELIVERED_CANCELLATION_CLEANUP_FAILURE`) | Cancelled by Scope Shutdown; primary Outcome discarded (unexpected cleanup failures attached onto exiting failure) |
+| **`Unassigned`** *(default)* | Default on `async`, `toStrand`, `shield`, `StrandCompositions.*` | Stopped by Scope Shutdown; escalates one `UndeliveredStrandOutcomeException` per Scope (`UNDELIVERED_STRAND_OUTCOME`) with reportable failures attached | Stopped by Scope Shutdown; attaches reportable failure onto exiting failure |
+| **`Await and Report`** | `Strands.launch(VoidTask)` or `strand.onScopeExitAwaitAndReport()` | Fail-fast propagating await; first failure aborts normal exit via `FailedTaskException` | Stopped by Scope Shutdown; attaches reportable failure onto exiting failure |
+| **`Cancel and Discard`** | `strand.onScopeExitCancelAndDiscard()`, `ScopeHandle.tryAsync`, or implicitly via `cancel()` / `*CancellingAfter` expiry | Cancelled after `Await and Report` completes and Scope enters *Shutting Down*; primary Outcome discarded (unexpected cleanup failures escalate as `UNDELIVERED_CANCELLATION_CLEANUP_FAILURE`) | Stopped by Scope Shutdown; primary Outcome discarded (unexpected cleanup failures attached onto exiting failure) |
 
 * **Explicit Policy Methods on `Strand<T>` (Event-First, Monotonic,
   *Open*-Only)**: Using the `onScopeExit*` prefix separates deferred policy
@@ -302,9 +297,11 @@ choreography in `[CORE-SCOPE-4]`):
 > `strand.cancel()` or `strand.onScopeExitCancelAndDiscard()` discards the
 > Strand's primary Outcome symmetrically on **both** normal and exceptional
 > Scope exit (even if the Strand had already completed in `State.FAILED` before
-> Scope exit), retaining only suppressed unwinding cleanup failures. Use
-> `Strands.launch(...)` or `onScopeExitAwaitAndReport()` for side-effecting
-> work whose failures must surface.
+> Scope exit), retaining only suppressed unwinding cleanup failures on a Core
+> Early-Termination Failure stop cause (an already-`State.FAILED` Strand has no
+> reportable failures per `[CORE-FAIL-4]`). Use `Strands.launch(...)` or
+> `onScopeExitAwaitAndReport()` for side-effecting work whose failures must
+> surface.
 
 ---
 
@@ -317,8 +314,9 @@ Strands defines four functional interfaces parameterized over a thrown
 lambdas without boilerplate `try`/`catch` wrappers. `Task<T, X>` and
 `Transform<I, O, X>` are **general throwing functional interfaces** (not
 inherently async — they execute inline on the calling thread when passed to
-`Strands.scope` or `Result`, and asynchronously on a Virtual Thread only when
-passed to `Strands.concurrent`, `Strands.async`, or `StrandGatherers`):
+`Strands.scope` or `Result`, and asynchronously on a Virtual Thread when passed
+to Virtual-Thread-spawning operations such as `Strands.concurrent` or
+`Strands.async`):
 
 | Functional Interface | Signature | Purpose |
 | :--- | :--- | :--- |
@@ -521,9 +519,19 @@ unwrappers returning `T` cluster under `get*` (`get`, `getOrDefault`,
 `getOrElse`, `getOrThrow`, plus `fold`). This mirrors `kotlin.Result` while
 addressing three gaps for Java Virtual Threads:
 
-1. `Result.runCatching(Task)` declares `throws InterruptedException` and
-   **never swallows `InterruptedException`**, preventing cooperative
-   cancellation from being silently captured as `Result.Failed`.
+1. `Result.runCatching(Task)` declares `throws InterruptedException`, **never
+   swallows direct `InterruptedException`**, and unwraps outer
+   `FailedTaskException` wrappers per `[CORE-FAIL-1]` #2 (preserving
+   wrapper-carried suppressed exceptions) so Strands failures remain matchable
+   without conflating a child Strand's wrapped `InterruptedException` with
+   caller interruption (`[CORE-FAIL-2]`). *(Prefer containerized access such as
+   `awaitResult()` over `Result.runCatching(strand::await)`. Around
+   `[CORE-FAIL-1]` #1 boundaries that wrap waiter interruption in
+   `FailedTaskException` while restoring the thread's interrupted status — such
+   as `Strands.scope` Normal-Exit Policy Actions or streaming operations — avoid
+   wrapping them directly in `Result.runCatching`, or rethrow caller
+   interruption via `.throwIf(e -> e instanceof InterruptedException &&
+   Thread.interrupted(), e -> (InterruptedException) e)`.)*
 2. Exposes symmetric **`flatMap`** and **`flatRecover`**.
 3. Supports typed `Class<E>` and `Predicate` failure filters on `recover`,
    `flatRecover`, and `throwIf`, passing the caught exception (typed to `E` on
@@ -541,7 +549,7 @@ and `ifFailed` take non-throwing `Consumer` as lightweight taps per §1.2 #9.
 
 | Category | Method(s) | Return Type & Contract |
 | :--- | :--- | :--- |
-| **Factories** | `Result.ofValue(T)`, `Result.ofFailure(Throwable)`, `Result.runCatching(Task<T, ?>) throws InterruptedException` | Pure constructors (`ofValue`/`ofFailure`), plus `runCatching` executing `task.run()` inline and capturing non-`InterruptedException` failures into `Result.Failed`. |
+| **Factories** | `Result.ofValue(T)`, `Result.ofFailure(Throwable)`, `Result.runCatching(Task<T, ?>) throws InterruptedException` | Pure constructors (`ofValue`/`ofFailure`), plus `runCatching` executing `task.run()` inline, rethrowing direct `InterruptedException`, and capturing other failures into `Result.Failed` (unwrapping outer `FailedTaskException` per `[CORE-FAIL-1]` #2). |
 | **State & Direct Access** | `isOk()`, `isFailed()`, `value()`, `failure()` | `isOk()` is `true` on `Ok`; `isFailed()` (`!isOk()`) is `true` for all failed outcomes. `value()` throws `IllegalStateException(failure)` on `Failed`; `failure()` throws `IllegalStateException` on `Ok`. |
 | **Chainable Taps** | `@CanIgnoreReturnValue Result<T> ifOk(Consumer<? super T>)`<br>`@CanIgnoreReturnValue Result<T> ifFailed(Consumer<? super Throwable>)` | Invokes action when matching and returns `this` for fluent chaining. |
 | **Chaining: Success** | `Result<R> map(Transform<? super T, ? extends R, X>) throws X`<br>`Result<R> flatMap(Transform<? super T, ? extends Result<? extends R>, X>) throws X` | Transforms `Ok` (incorporating returned `Result` in `flatMap`) and preserves `Failed`. |

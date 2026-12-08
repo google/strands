@@ -1,7 +1,7 @@
 # Strands Reference
 
 This directory contains the technical reference documentation for **Strands**
-(`com.google.async.strands`), organized into five peer layers:
+(`com.google.async.strands`), organized into five reference documents:
 
 ## Reference Documents
 
