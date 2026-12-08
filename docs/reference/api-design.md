@@ -1,7 +1,7 @@
 # Strands API Design & Java Surface Binding
 
 This document specifies how the domain concepts and normative invariants in
-[`spec/core.md`](spec/core.md), `spec/composition.md`,
+[`spec/core.md`](spec/core.md), [`spec/composition.md`](spec/composition.md),
 [`spec/environment.md`](spec/environment.md),
 [`spec/interop-spi.md`](spec/interop-spi.md),
 [`spec/streams.md`](spec/streams.md), and `spec/testing.md`
@@ -33,11 +33,11 @@ tier:
    `EventListener`, `TimingMode`, `ContextPropagationOperator`, and
    `StrandsInterop`.
 2. **Core-Conserving Facilities** ([`streams.md`](spec/streams.md),
-   `composition.md`, `testing.md` — Scoped Streams, Concurrent Stream
-   Gatherers, Multi-Strand Composition, and the external JUnit 4 testing harness
-   built strictly on Foundation invariants) → Java surface: `StrandStreams`,
-   `StrandGatherers`, `StrandCompositions`, `StrandsRule`, `StrandsRuleConfig`,
-   and `StrandsAsserts`.
+   [`composition.md`](spec/composition.md), `testing.md` — Scoped Streams,
+   Concurrent Stream Gatherers, Multi-Strand Composition, and the external
+   JUnit 4 testing harness built strictly on Foundation invariants) → Java
+   surface: `StrandStreams`, `StrandGatherers`, `StrandCompositions`,
+   `StrandsRule`, `StrandsRuleConfig`, and `StrandsAsserts`.
 3. **Ecosystem Adapters** *(planned `interop-*.md` — language and framework
    bridges built on Foundation + Interop SPI)*.
 
@@ -130,7 +130,7 @@ Ordered from everyday application APIs to specialized hooks and interop SPI:
 | **§2. Execution Trees & Scopes** | `Strands` (`concurrent`, `scope`, `launch`, `inScope`), `StrandsFuture<T>` | [`spec/core.md`](spec/core.md) |
 | **§3–§4. Strands, Await & Observe** | `Strands` (`async`, `toStrand`, `shield`), `Strand<T>`, `Strand.State`, `Task`, `VoidTask`, `Transform`, `EmitterTask` | [`spec/core.md`](spec/core.md) |
 | **§5. Outcomes & `Result<T>`** | `Result<T>` (`Ok`, `Failed`), `FailedTaskException`, `ScopeShutdownException`, `UndeliveredStrandOutcomeException` | [`spec/core.md`](spec/core.md) |
-| **§6. Multi-Strand Composition** | `StrandCompositions` (`allSuccessful`, `firstSuccessful`, `allCompleted`) | `spec/composition.md` |
+| **§6. Multi-Strand Composition** | `StrandCompositions` (`allSuccessful`, `firstSuccessful`, `allCompleted`) | [`spec/composition.md`](spec/composition.md) |
 | **§7. Streams & Gatherers** | `StrandStreams`, `Emitter<T>`, `EmitterStreamConfig`, `StrandGatherers`, `GathererConfig` | [`spec/streams.md`](spec/streams.md) |
 | **§8. JUnit 4 Testing Harness** | `StrandsRule` (`@StrandsRule.InStrand`), `StrandsRuleConfig`, `StrandsAsserts` | `spec/testing.md` |
 | **§9. Environment & Hooks** | `Environment`, `EnvironmentOverlayConfig`, `EnvironmentProvider`, `ContextPropagationOperator`, `EventListener`, `TimingMode` | [`spec/environment.md`](spec/environment.md) |
@@ -556,6 +556,64 @@ and `ifFailed` take non-throwing `Consumer` as lightweight taps per §1.2 #9.
 | **Chaining: Failure Recovery** | `Result<T> recover(Transform<? super Throwable, ? extends T, X>) throws X`<br>`Result<T> recover(Class<E>, Transform<? super E, ? extends T, X>) throws X`<br>`Result<T> recover(Predicate<? super Throwable>, Transform<? super Throwable, ? extends T, X>) throws X`<br>`Result<T> flatRecover(...)` *(same 3 filter forms returning `? extends Result<? extends T>`)* | On matching failure, passes the caught exception (typed `E` for `Class<E>`, `Throwable` otherwise) to the recovery transform; `recover` wraps returned `T` into `Ok`, while `flatRecover` incorporates returned `Result`. Returns `this` on `Ok` or non-matching failure. |
 | **Chaining: Selective Rethrow** | `@CanIgnoreReturnValue Result<T> throwIf(Class<E>) throws E`<br>`@CanIgnoreReturnValue Result<T> throwIf(Class<E>, Function<? super E, ? extends X>) throws X`<br>`@CanIgnoreReturnValue Result<T> throwIf(Predicate<? super Throwable>, Function<? super Throwable, ? extends X>) throws X` | On matching failure, rethrows the matched `E` directly (1-arg) or throws the exception returned by the function (2-arg); returns `this` on `Ok` or non-matching failure. |
 | **Terminal Unwrappers (`get*` & `fold`)** | `T get()`<br>`T getOrDefault(T defaultValue)`<br>`T getOrElse(Transform<? super Throwable, ? extends T, X>) throws X`<br>`T getOrThrow(Function<? super Throwable, ? extends X>) throws X`<br>`R fold(Transform<? super T, ? extends R, X>, Transform<? super Throwable, ? extends R, Y>) throws X, Y` | Exit `Result<T>` directly to `T` (or `R`): `get()` throws `FailedTaskException.wrap(failure())`; `getOrDefault` / `getOrElse` return fallback `T`; `getOrThrow` throws translated `X`; `fold` collapses both branches into `R`. |
+
+---
+
+## 6. Multi-Strand Composition API (`StrandCompositions`, `[COMP-*]`)
+
+`StrandCompositions` exposes direct static factory methods combining finite
+sequences of visible candidate Strands into an ordinary derived `Strand`
+(default policy `Unassigned`; no intermediate one-shot composer or
+`Stream<Strand<T>>` overloads):
+
+```java
+public final class StrandCompositions {
+  @SafeVarargs
+  public static <T extends @Nullable Object> Strand<List<T>> allSuccessful(
+      Strand<? extends T>... candidates);
+  public static <T extends @Nullable Object> Strand<List<T>> allSuccessful(
+      Iterable<? extends Strand<? extends T>> candidates);
+
+  @SafeVarargs
+  public static <T extends @Nullable Object> Strand<T> firstSuccessful(
+      Strand<? extends T>... candidates);
+  public static <T extends @Nullable Object> Strand<T> firstSuccessful(
+      Iterable<? extends Strand<? extends T>> candidates);
+
+  @SafeVarargs
+  public static <T extends @Nullable Object> Strand<List<Result<T>>> allCompleted(
+      Strand<? extends T>... candidates);
+  public static <T extends @Nullable Object> Strand<List<Result<T>>> allCompleted(
+      Iterable<? extends Strand<? extends T>> candidates);
+}
+```
+
+* **Covariant Inputs & Eager Preconditions (`[COMP-RULES-1.1]`,
+  `[STREAM-ORDER-1]` #1)**: Accepts covariant `Strand<? extends T>` inputs
+  returning wildcard-free `Strand` types (§1.2 #8; e.g.,
+  `firstSuccessful(dogStrand, catStrand)` → `Strand<Animal>`). Following §1.2
+  #6, rejects `null` collections or elements (`NullPointerException`), duplicate
+  Strand identities (with element `null`/duplicate checks evaluated in input
+  order per `[STREAM-ORDER-1]` #1) and empty sequences on `firstSuccessful`
+  (`IllegalArgumentException`), out-of-*Open*-Scope calls
+  (`IllegalStateException`), and invisible candidates
+  (`IllegalArgumentException`). Empty sequences on `allSuccessful` and
+  `allCompleted` succeed with an unmodifiable empty `List` that accepts null
+  queries (such as `contains(null)` / `indexOf(null)` returning `false` / `-1`,
+  e.g. `Collections.emptyList()`).
+* **Immutable Repeatable Outputs**: `allSuccessful` returns an unmodifiable
+  input-order `List<T>` preserving `null` elements and tolerating null queries
+  (e.g. `Collections.unmodifiableList(Arrays.asList(...))`), and `allCompleted`
+  returns an unmodifiable input-order `List<Result<T>>`. Both are safely
+  re-readable across multiple `await()` / `observeResult*()` calls.
+* **Delegated Lifecycle Control (`[COMP-RULES-1.1..1.2]`)**: Supplying a
+  Candidate Strand delegates cancellation and discard control to the Composition
+  (without transferring Owning Scope containment): on short-circuit or direct
+  `CANCELLED` / `TIMED_OUT`, `cancel()` is invoked on all non-deciding
+  candidates (including already-Terminal ones, setting `Cancel and Discard`); on
+  Owning-Scope `SCOPE_SHUTDOWN`, `cancel()` is forwarded to ancestor-Scope
+  candidates only (including already-Terminal ones). Callers protecting a shared
+  candidate wrap it explicitly in `Strands.shield(shared)`.
 
 ---
 

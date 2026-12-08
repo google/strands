@@ -89,7 +89,8 @@ try (Stream<String> blocking = StrandStreams.fromEmitter(emitter -> awaitNextPag
               throw e;
             }
           });
-  awaitConsumerParked(); // Suspension Point lets 'consumer' run and park on the next element.
+  // Suspends on unrelated I/O; assume 'consumer' is parked on blocking.toList():
+  doBlockingServiceCall();
   consumer.cancel();
   Result<List<String>> res = consumer.awaitResult();
   assert res.isFailed();
@@ -131,7 +132,7 @@ try (Stream<Integer> rows = StrandStreams.fromEmitter(emitter -> {
 //    with IllegalStateException before mutating stream state:
 AtomicReference<Stream<String>> selfRef = new AtomicReference<>();
 try (Stream<String> self = StrandStreams.fromEmitter(emitter -> {
-  // Assume selfRef holds 'self' once the producer runs:
+  // Non-null: parent sets selfRef before yielding the permit in self.toList() ([CORE-EXEC-1]).
   assertThrows(IllegalStateException.class, () -> selfRef.get().close());
   emitter.emit("ok");
 })) {

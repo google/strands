@@ -183,9 +183,9 @@ try {
     }).onScopeExitCancelAndDiscard();
     Strand<String> inFlight = Strands.async(this::fetchSlowReport);
 
-    // Suspension Point yields the permit; assume unassignedFail and
-    // discardedFail have failed while inFlight is still running before throw:
-    doSuspendingWork();
+    // Suspends on unrelated I/O; assume unassignedFail and discardedFail have failed
+    // while inFlight is still running before throw:
+    doBlockingServiceCall();
     throw new IllegalStateException("body-failed");
     // Scope Shutdown transitions the closing Scope to Shutting Down (rejecting
     // further instantiation on it) and transitions inFlight ->
@@ -291,8 +291,8 @@ Strand<@Nullable Void> unwinding = Strands.async(() -> {
   }
   return null;
 });
-// Suspension Point yields the permit; assume 'unwinding' is RUNNING inside its try-block:
-doSuspendingWork();
+// Suspends on unrelated I/O; assume 'unwinding' is RUNNING inside its try-block:
+doBlockingServiceCall();
 unwinding.cancel(); // Non-blocking. Returns immediately (policy -> Cancel and Discard).
 // observeResultNow() returns Optional.empty() until finally completes.
 Result<@Nullable Void> finalOutcome = unwinding.awaitResult(); // Joins until Terminal.
@@ -435,8 +435,8 @@ Strand<@Nullable Void> waiter = Strands.async(() -> {
   return null;
 });
 
-// Suspension Point yields the permit; assume 'waiter' is parked inside target.await():
-doSuspendingWork();
+// Suspends on unrelated I/O; assume 'waiter' is parked inside target.await():
+doBlockingServiceCall();
 waiter.cancel();
 waiter.awaitResult();
 assert waiter.state() == Strand.State.CANCELLED;
@@ -513,8 +513,8 @@ Strand<String> cancelling = Strands.async(() -> {
     return awaitBackendStream(); // Throws InterruptedException when cancelled (absorbed)
   }
 });
-// Suspension Point yields the permit; assume 'cancelling' is running inside its try-block:
-doSuspendingWork();
+// Suspends on unrelated I/O; assume 'cancelling' is running inside its try-block:
+doBlockingServiceCall();
 cancelling.cancel();
 Result<String> r = cancelling.awaitResult();
 assert cancelling.state() == Strand.State.CANCELLED;

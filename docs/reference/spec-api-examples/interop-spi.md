@@ -49,9 +49,10 @@ Strands.concurrent(() -> {
     resumeContinuation();
   });
   assert dispatched;
-  // Keep the Scope Open (suspended) while the dispatched slice runs; returning
-  // immediately closes the Scope and skips unstarted slices:
-  awaitContinuationComplete();
+  // Suspends on unrelated I/O while the Scope stays Open; assume the dispatched
+  // slice runs before the Scope returns (returning early closes the Scope and
+  // skips unstarted slices):
+  doBlockingServiceCall();
   return null;
 }).get();
 
@@ -89,8 +90,8 @@ Strands.scope(() -> {
     }
   }, directExecutor());
 
-  // Suspend so the bridged Child Strand acquires the permit and enters its try-block:
-  awaitChildEnteredTryBlock();
+  // Suspends on unrelated I/O; assume the bridged Child Strand entered its try-block:
+  doBlockingServiceCall();
   future.cancel(true); // Resolves future immediately and interrupts Child Strand (unwinds at Scope exit join)
   return "early-return";
   // Scope exit joins the Child Strand; "cleanup-bug" escalates to [ENV-ERR-1]
@@ -162,9 +163,9 @@ Strands.concurrent(() -> {
     sharedState.add("from-permit-turn");
   });
   assert enqueued;
-  // Suspending while the tree is Active yields the permit so the queued turn runs
+  // Suspends on unrelated I/O while the tree is Active; assume the queued turn runs
   // (non-retaining: turns still queued at Execution Tree Terminated are discarded):
-  awaitCompanionEvent(); // Suspension Point -> yields permit
+  doBlockingServiceCall();
   return null;
 }).get();
 ```

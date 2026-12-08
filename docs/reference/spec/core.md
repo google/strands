@@ -10,7 +10,7 @@ design rationale and Kotlin Coroutines comparisons in
 `architecture.md`, and companion specifications in the
 [Specification Index](index.md):
 
-* Multi-Strand Composition (`composition.md`, `[COMP-*]`)
+* [Multi-Strand Composition](composition.md) (`[COMP-*]`)
 * [Environment, Logical Context & Observability](environment.md) (`[ENV-*]`)
 * [Cross-Runtime Interoperability SPI](interop-spi.md) (`[INTEROP-SPI-*]`)
 * [Streaming & Gatherers](streams.md) (`[STREAM-*]`)

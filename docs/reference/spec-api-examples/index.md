@@ -15,7 +15,7 @@
 | [**Environment, Context & Observability Examples**](environment.md) | `[ENV-*]` | [`spec/environment.md`](../spec/environment.md) |
 | [**Cross-Runtime Interop SPI Examples**](interop-spi.md) | `[INTEROP-SPI-*]` | [`spec/interop-spi.md`](../spec/interop-spi.md) |
 | [**Streaming & Gatherers Examples**](streams.md) | `[STREAM-*]` | [`spec/streams.md`](../spec/streams.md) |
-| **Multi-Strand Composition Examples** (`composition.md`) | `[COMP-*]` | `spec/composition.md` *(planned)* |
+| [**Multi-Strand Composition Examples**](composition.md) | `[COMP-*]` | [`spec/composition.md`](../spec/composition.md) |
 | **Testing Harness Examples** (`testing.md`) | `[TEST-RULE-*]` | `spec/testing.md` *(planned)* |
 
 ## Related Documentation
