@@ -48,8 +48,11 @@ obey four shared invariants:
    up to capacity ahead of pulls once the calling Virtual Thread suspends).
    Parallel evaluation is unsupported: **Scoped Streams** synchronously reject
    parallel mode, and **Stream Gatherers** are sequential-only stages whose
-   per-element and completion callbacks synchronously reject off-Scope or
-   concurrent invocations (`[CORE-SCOPE-1]`). Every **Scoped Stream** is
+   per-element and completion callbacks require `[CORE-SCOPE-1]` downward
+   visibility of the **Evaluation Scope** and reject off-Scope or
+   concurrent/re-entrant invocations (checked before post-abort stop fast paths,
+   cancelling in-flight element Strands per `[STREAM-GATHER-2]`). Every **Scoped
+   Stream** is
    single-traversal (a second traversal, starting a traversal after close, or
    overlapping concurrent pulls on the same stream are synchronously rejected;
    advancing an active traversal after close immediately signals normal
@@ -261,3 +264,119 @@ a **Scoped Stream** over a finite sequence of candidate Strands to the current
    listeners and Owning Scope tracking references are released upon the Owning
    Scope reaching *Terminated* (`[CORE-SCOPE-4]`, `[CORE-SCOPE-2]`).
 
+---
+
+## 5. Concurrent Stream Gatherers (`[STREAM-GATHER-*]`)
+
+### `[STREAM-GATHER-1]` Recipes, Bounded Concurrency, Opportunistic Draining & Modes
+
+Following `[STREAM-RULES-1]`, a **Stream Gatherer** configures concurrent
+element mapping instantiated per sequential pipeline evaluation in the current
+*Open* **Evaluation Scope**:
+
+1. **Recipe Preconditions & Evaluation-Scope Instantiation**: Configuring a
+   non-positive **Concurrency Limit** (`< 1`), a null or negative per-element
+   **Deadline**, or a null transformation function is synchronously rejected
+   ([`core.md`](core.md) §1.4). Pipeline instantiation and per-element /
+   completion callbacks obey `[STREAM-RULES-1]` #1–#2 (requiring
+   `[CORE-SCOPE-1]` downward visibility of the **Evaluation Scope**, while
+   spawning each element Strand binds to the **Evaluation Scope** and requires
+   it to remain *Open*) and `[STREAM-GATHER-2]`.
+2. **Concurrency-Gated Strand Creation & Ordering Modes**: For each upstream
+   input element (nullable per `[STREAM-RULES-1]` #2), the gatherer spawns an
+   **Active** **Managed Execution** **Strand** (`[CORE-STRAND-2]`,
+   `[CORE-EXEC-6]`) in the **Evaluation Scope** (capturing the evaluating
+   Virtual Thread's active Logical Context per `[ENV-CTX-1]` #1–#3) with
+   **`Cancel and Discard`** (`[STREAM-RULES-1]` #4), mapping the element to one
+   output value (which may be null). Outcome **Delivered** semantics follow
+   `[STREAM-RULES-1]` #4 uniformly across **Ordered** and **Unordered** modes:
+   * **Single Concurrency Bound, Opportunistic Draining & Post-Spawn Gating**:
+     Total **Non-Terminal** plus unemitted **Terminal** element Strands never
+     exceeds **Concurrency Limit**. On every upstream element ingestion
+     (opportunistically **before** spawning the incoming element Strand) and at
+     upstream end-of-stream, the gatherer drains eligible already-**Terminal**
+     element Strands (ordered per `[CORE-EXEC-3]` #4). If spawning an incoming
+     element fills **Concurrency Limit**, the consumer immediately parks at a
+     **Suspension Point** (`[CORE-EXEC-2]`) until at least one eligible element
+     reaches **Terminal** and drains (dropping active/unemitted count below
+     **Concurrency Limit**) before requesting the next upstream element —
+     avoiding extra upstream pull-ahead on short-circuit and preventing slow or
+     blocking upstreams from stalling delivery of completed elements. Otherwise
+     the consumer parks only when draining remaining elements at upstream
+     end-of-stream.
+   * **Ordered (Encounter-Order Default)**: Drains consecutive
+     already-**Terminal** head-of-line element Strands in encounter order,
+     parking on head-of-line **Terminal** completion when gating at
+     **Concurrency Limit** or draining at upstream end-of-stream.
+   * **Unordered**: Drains already-**Terminal** element Strands in completion
+     order (earliest-**Terminal** first), parking until any **Non-Terminal**
+     element Strand reaches **Terminal** when gating at **Concurrency Limit** or
+     draining at upstream end-of-stream.
+3. **Error Modes**:
+   * **Resilient Mode (Containerized Outcomes)**: Emits one **Containerized**
+     **Outcome** (`[CORE-FAIL-3]`) per input element without cancelling sibling
+     element Strands when an individual element fails.
+   * **Fail-Fast Mode (Propagating Outcomes)**: Performs **Propagating
+     Outcome Access** (`[CORE-FAIL-3]`), emitting unwrapped **Succeeded** values
+     downstream and aborting the pipeline upon flushing the first **Failed**
+     element (`[STREAM-GATHER-2]`).
+
+### `[STREAM-GATHER-2]` Abort Cancellation, Post-Abort State & Failure Propagation
+
+Stream Gatherers enforce structured non-blocking **Cancel** propagation
+(`[CORE-STRAND-5]`) and an irreversible post-abort state across in-flight
+element Strands:
+
+* **Abort Cancellation & Irreversible Post-Abort State**: Whenever evaluation
+  aborts early — due to **Propagating Outcome Access** (`[CORE-FAIL-3]`) of a
+  **Failed** element Strand in **Fail-Fast Mode** (head-of-line in **Ordered**
+  mode; completion order in **Unordered** mode), an unhandled exception while
+  delivering elements downstream (aborting both **Fail-Fast** and **Resilient**
+  modes), downstream short-circuiting, consumer interruption at a suspending
+  wait (`[STREAM-RULES-1]` #3), a synchronous element-Strand spawn failure, or a
+  mid-evaluation off-Scope or concurrent/re-entrant per-element or completion
+  callback (`[STREAM-RULES-1]` #2; unlike pure precondition rejection in
+  [`core.md`](core.md) §1.4, mid-evaluation callback rejection cancels
+  already-spawned element Strands before throwing) — the per-pipeline gatherer
+  instance transitions irreversibly into a terminal aborted state serialized
+  atomically with element-Strand registration (so no concurrently spawning
+  Strand can escape uncancelled), invokes non-blocking **Cancel**
+  (`[CORE-STRAND-5]`) on all remaining buffered and active element Strands,
+  releases tracking references and completion listeners for `[CORE-SCOPE-2]`
+  Bounded Runtime Retention, and unblocks any currently parked consumer Virtual
+  Thread without marking any unconsumed element Strand **Delivered**. Off-Scope
+  and concurrent/re-entrant callback checks run before the post-abort fast path
+  (`[STREAM-RULES-1]` #2); once aborted, any subsequent in-Scope, non-concurrent
+  per-element or completion callback (such as end-of-stream finalization invoked
+  after downstream short-circuit) and any resuming callback stop normally
+  without further spawning, awaiting, **Delivered** marking, or downstream
+  emission.
+* **Failure Wrapping & Unobserved Aborts**: Fail-Fast element failures
+  (`[CORE-FAIL-3]`) and consumer interruption (`[STREAM-RULES-1]` #3) propagate
+  wrapped per `[CORE-FAIL-1]` #1; direct downstream exceptions, synchronous
+  spawn failures, and off-Scope or concurrent/re-entrant callback rejections
+  propagate unwrapped (not a wrapping boundary under `[CORE-FAIL-1]` #1).
+  Upstream exceptions or abandoned partial traversals rely on **Evaluation
+  Scope** exit (`[CORE-SCOPE-2]`, `[CORE-SCOPE-4]`) to cancel and join remaining
+  `Cancel and Discard` element Virtual Threads.
+
+### `[STREAM-GATHER-3]` Non-Starving Per-Element Deadlines
+
+Configuring a non-negative per-element **Deadline** (`>= 0`) on a **Stream
+Gatherer** defines a companion-specification deadline (`[CORE-STRAND-1]`)
+bounding the lifetime of each started element Strand (`0` initiates *Timed Out*
+synchronously before the newly started **Active** element Strand can enter
+*Running* — never indicating "no timeout" — ensuring `[CORE-EXEC-6]` #1 skips
+Logical Context installation and user transformation code and runs
+`[ENV-CTX-1]` #2 **discard/release**):
+
+* Each element's Deadline starts when its element Strand is started (after
+  acquiring a **Concurrency Limit** slot per `[STREAM-GATHER-1]`, so pre-launch
+  backpressure does not consume the element's Deadline).
+* Per-element Deadlines obey **Non-Starving Deadlines** (`[CORE-EXEC-1]`) and
+  `[CORE-SCOPE-2]` Bounded Runtime Retention once the element Strand reaches
+  **Terminal**. If the element Strand is still **Non-Terminal** when its
+  Deadline expires, Strands invokes `[CORE-STRAND-1]` **Early-Termination
+  Initiation** (*Timed Out*), and the gatherer waits for **Terminal** (ordered
+  per `[CORE-EXEC-3]` #4) before downstream delivery or Fail-Fast abort
+  (`[STREAM-GATHER-1]`, `[STREAM-GATHER-2]`).

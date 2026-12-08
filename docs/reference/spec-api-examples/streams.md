@@ -164,3 +164,108 @@ try (Stream<Strand<String>> completed = StrandStreams.inCompletionOrder(slow, fa
 slow.cancel(); // Transitions 'slow' to Cancel and Discard.
 ```
 
+---
+
+## 3. Concurrent Stream Gatherers (`[STREAM-GATHER-*]`)
+
+### `[STREAM-GATHER-1]` Recipes, Bounded Concurrency, Modes & Orthogonal Flattening
+
+```java
+// 1. Road 1 direct one-liners (default: concurrency=8, ordered, no element timeout).
+//    Both inputs and mapped outputs preserve nulls; flattening composes via Stream.flatMap:
+List<@Nullable String> labels = Stream.<@Nullable String>of("a", null, "b")
+    .gather(StrandGatherers.map(id -> id == null ? null : fetchLabel(id)))
+    .toList();
+
+List<String> expanded = Stream.of("batch-1", "batch-2")
+    .gather(StrandGatherers.map(this::fetchItems))
+    .flatMap(List::stream)
+    .toList();
+
+// 2. Road 2 immutable, Scope-independent GathererConfig & reusable Gatherer recipes:
+//    Safe to create outside any Scope (e.g., as static final constants); freely
+//    branchable across ordered/unordered and timeouts.
+GathererConfig base = StrandGatherers.configureGatherer()
+    .concurrency(16)
+    .elementTimeout(Duration.ofSeconds(2));
+GathererConfig fastUnordered = base.unordered().noElementTimeout();
+Gatherer<String, ?, String> reusable = fastUnordered.ordered().map(this::fetchLabel);
+
+// Inside an Open Scope, the same stateless Gatherer binds a fresh Evaluation Scope
+// on each pipeline evaluation:
+List<String> firstBatch = Strands.scope(() -> Stream.of("x", "y").gather(reusable).toList());
+List<String> secondBatch = Strands.scope(() -> Stream.of("z").gather(reusable).toList());
+List<Result<String>> bestEffort = Stream.of("p", "q")
+    .gather(fastUnordered.mapToResult(this::fetchLabel))
+    .toList();
+
+// 3. Eager Evaluation-Scope check even on empty upstreams (run outside any Open Scope):
+//    IllegalStateException is thrown before the empty stream returns.
+assertThrows(
+    IllegalStateException.class,
+    () -> Stream.<String>empty().gather(reusable).toList());
+```
+
+### `[STREAM-GATHER-2]` Resilient Isolation, Fail-Fast & Short-Circuit Cancellation
+
+```java
+// 1. Resilient mode (mapToResult): element failures emit Result.Failed without
+//    cancelling sibling element Strands.
+List<Result<String>> resilient = Stream.of("ok", "boom", "also-ok")
+    .gather(StrandGatherers.mapToResult(id -> {
+      if ("boom".equals(id)) {
+        throw new IOException("transient");
+      }
+      return fetchLabel(id);
+    }))
+    .toList();
+
+// 2. Fail-Fast mode (map): throws FailedTaskException.wrap(cause) and cancels
+//    remaining in-flight element Strands without blocking to join them.
+//    Ordered mode waits for head-of-line; unordered mode aborts as soon as any
+//    element fails in completion order.
+FailedTaskException err = assertThrows(
+    FailedTaskException.class,
+    () -> Stream.of("slow-ok", "fast-boom")
+        .gather(StrandGatherers.configureGatherer()
+            .concurrency(4)
+            .unordered()
+            .map(id -> {
+              if ("fast-boom".equals(id)) {
+                throw new IOException("boom");
+              }
+              return fetchSlowLabel(id);
+            }))
+        .toList());
+assert err.getCause() instanceof IOException;
+
+// 3. Downstream short-circuiting (.findFirst() / .limit(N)) immediately invokes
+//    non-blocking cancel() on all remaining buffered and active element Strands:
+Optional<String> firstCompleted = Stream.of("s1", "s2", "s3", "s4")
+    .gather(StrandGatherers.configureGatherer()
+        .concurrency(4)
+        .unordered()
+        .map(this::fetchLabel))
+    .findFirst();
+```
+
+### `[STREAM-GATHER-3]` Non-Starving Per-Element Deadlines & `Duration.ZERO`
+
+```java
+// 1. Each element's timeout starts ONLY after it acquires a concurrency slot
+//    (pre-launch backpressure does not consume an element's deadline):
+List<Result<String>> bounded = Stream.of("item-1", "item-2", "item-3")
+    .gather(StrandGatherers.configureGatherer()
+        .concurrency(2)
+        .elementTimeout(Duration.ofMillis(250))
+        .mapToResult(this::fetchSlowLabel))
+    .toList();
+
+// 2. Duration.ZERO is an immediate 0 ms per-element deadline (never "no timeout"):
+List<Result<String>> timedOut = Stream.of("instant-timeout")
+    .gather(StrandGatherers.configureGatherer()
+        .elementTimeout(Duration.ZERO)
+        .mapToResult(this::fetchSlowLabel))
+    .toList();
+assert timedOut.getFirst() instanceof Result.Failed<String>(TimeoutException _);
+```

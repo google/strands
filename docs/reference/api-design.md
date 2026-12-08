@@ -644,6 +644,59 @@ public static <T extends @Nullable Object> Stream<Strand<T>> inCompletionOrder(
 > supplied Strand before its Owning Scope exits to avoid
 > `UndeliveredStrandOutcomeException`.
 
+### 7.3 Concurrent Stream Gatherers (`StrandGatherers` & `GathererConfig`, `[STREAM-GATHER-1..3]`)
+
+```java
+public final class StrandGatherers {
+  public static <T extends @Nullable Object, R extends @Nullable Object>
+      Gatherer<T, ?, R> map(Transform<? super T, ? extends R, ?> mapper);
+  public static <T extends @Nullable Object, R extends @Nullable Object>
+      Gatherer<T, ?, Result<R>> mapToResult(
+          Transform<? super T, ? extends R, ?> mapper);
+  @CheckReturnValue
+  public static GathererConfig configureGatherer();
+}
+
+@CheckReturnValue
+@ThreadSafe
+public final class GathererConfig {
+  public GathererConfig concurrency(int limit); // default: 8
+  public GathererConfig ordered();              // default
+  public GathererConfig unordered();
+  public GathererConfig elementTimeout(Duration timeout); // default: unset
+  public GathererConfig noElementTimeout();
+
+  public <T extends @Nullable Object, R extends @Nullable Object>
+      Gatherer<T, ?, R> map(Transform<? super T, ? extends R, ?> mapper);
+  public <T extends @Nullable Object, R extends @Nullable Object>
+      Gatherer<T, ?, Result<R>> mapToResult(
+          Transform<? super T, ? extends R, ?> mapper);
+}
+```
+
+* **Validation & Knobs (`[STREAM-GATHER-1]`, `[STREAM-GATHER-3]`)**:
+  `concurrency(limit)` rejects `limit < 1` (`IllegalArgumentException`);
+  `elementTimeout(timeout)` rejects `null` (`NullPointerException`) and negative
+  durations (`IllegalArgumentException`, with `Duration.ZERO` as an immediate
+  0 ms deadline per §1.2 #4; `noElementTimeout()` clears an inherited deadline);
+  `map` and `mapToResult` reject `null` `mapper` (`NullPointerException`).
+  Concurrent flattening composes orthogonally via standard `Stream.flatMap`.
+* **Sequential Scope Binding (`Gatherer.ofSequential`)**: Returned `Gatherer`s
+  bind eagerly to the current *Open* Evaluation Scope at stream evaluation
+  (throwing `IllegalStateException` outside an *Open* Scope, even on empty
+  upstreams), do not support `stream.parallel()`, and cancel remaining element
+  Strands before throwing `IllegalStateException` on any off-Scope or
+  concurrent/re-entrant integrator or finisher callback
+  (`[STREAM-GATHER-1..2]`).
+* **Failure Surface (`[STREAM-GATHER-2]`)**: `map` (Fail-Fast) emits `@Nullable
+  R` and aborts on element failure via `FailedTaskException.wrap(failure)`,
+  whereas `mapToResult` (Resilient) emits `Result<R>` without cancelling sibling
+  Strands (§1.2 #3). Consumer interruption at suspending waits restores
+  interrupt status and throws `FailedTaskException.wrap(InterruptedException)`,
+  while direct downstream exceptions, synchronous spawn failures, and off-Scope
+  or concurrent/re-entrant `IllegalStateException` propagate unwrapped — all
+  after non-blocking `cancel()` of remaining element Strands.
+
 ---
 
 ## 9. `Environment`, Discovery, Context, Observability & UEH (`[ENV-*]`)
