@@ -191,6 +191,90 @@ Execution** (`[CORE-EXEC-6]`):
   propagation of such state across Managed Execution must bridge it through
   Logical Context.
 
+### `[ENV-OBS-1]` Non-Interfering Lifecycle Observability & Coherent Sampling
+
+An Execution Tree's Environment may attach a **Lifecycle Observer** and a
+**Timing Policy** obeying `[ENV-HOOK-1]` (**Passive Hook**). Observer callbacks
+never expose live Scope or Strand handles; **Outcome-Less Managed Execution**
+and synchronously rejected or conditionally refused launches
+([`core.md`](core.md) §1.4) emit no Scope or Strand events.
+
+**Explicit Scopes** (**Top-Level Scopes** and explicit lexical **Child Scopes**;
+a Managed Execution Strand's implicit Child Scope per `[CORE-STRAND-2]` is
+accounted for through its Strand's own events) and **all Strands** (including
+**Immediate-Terminal** Strands per `[CORE-STRAND-1]`) follow one symmetric
+three-event lifecycle (**Created → [Active Entry] → Completed**), combining
+universal **Lifecycle Counts** (**Created** and **Completed**) with **Execution
+Timing Milestones** (timed **Active Entry** start delays and **Completed**
+execution durations):
+
+1. **Created** *(Lifecycle Count — emitted once per entity on successful
+   creation, keeping **Created** and **Completed** counts balanced across all
+   paths)*: Emitted synchronously when an Explicit Scope or Strand is created.
+2. **Active Entry** *(Execution Timing Milestone — emitted **iff** the entity
+   enters Active execution: *Open* for Explicit Scopes, *Running* for Strands)*:
+   * **Queued Entities** (Top-Level Scopes and Strands starting in
+     *Schedulable*): supplies elapsed start delay from **Created** to entering
+     *Open* / *Running* when timing is enabled, or an untimed indicator when
+     timing is disabled.
+   * **Entities Entering *Open* / *Running* Directly** (inline lexical Child
+     Scopes per `[CORE-SCOPE-5]` and Strands starting directly in *Running* per
+     `[CORE-STRAND-1]`): supplies an untimed indicator.
+   * **Short-Circuited & Immediate-Terminal Entities** (Top-Level Scopes
+     skipping *Open* per `[CORE-SCOPE-7]`, *Schedulable* Strands stopped before
+     entering *Running*, and **Immediate-Terminal** Strands): **Active Entry**
+     is **skipped**.
+3. **Completed** *(Lifecycle Count + Execution Timing Milestone — emitted once
+   per entity on reaching *Terminated* / **Terminal**)*: Emits a single
+   completion event (carrying the Strand's **Terminal** lifecycle state for
+   Strands) with elapsed execution duration from **Active Entry** to completion
+   when **Active Entry** ran and timing is enabled, or an untimed indicator when
+   **Active Entry** was skipped or timing is disabled.
+
+*(Intermediate teardown states such as Scope *Shutting Down* and Strand
+*Cancelling* are diagnostic timing boundaries not required in the baseline
+event set.)*
+
+* **Per-Entity Ordering & Completion Visibility**: Observer events for any
+  single Explicit Scope or Strand are delivered in strict causal lifecycle order
+  (**Created → [Active Entry] → Completed**, including for bridged External
+  Execution completing on external threads), and **Completed** emits
+  synchronously **before** completion visibility (`[CORE-EXEC-3]` #2 / #4).
+* **Per-Tree Accessor Snapshotting, Monotonic Durations & Coherent Sampling**:
+  At each **Execution Tree**'s creation, Strands snapshots the Environment's
+  **Lifecycle Observer** once and its **Timing Policy** at most once (may be
+  omitted when only the built-in no-op observer is attached) under
+  `[ENV-HOOK-1]` **Passive Hook Isolation**, falling back to the built-in no-op
+  observer and disabled timing on throws or missing/null returns. When timing is
+  enabled for an Execution Tree, Strands supplies monotonic non-negative
+  durations (supplying an untimed indicator when timing is disabled or
+  unsampled). Under probabilistic timing sampling, a single sampling decision is
+  made once at Execution Tree creation — shared across all Top-Level Scopes
+  (`[CORE-SCOPE-7]`), Child Scopes, and Strands in that tree, and evaluated
+  independently for separate Execution Trees (`[CORE-EXEC-4]`) even when
+  inheriting a current enclosing Scope's Environment.
+
+### `[ENV-ERR-1]` Unhandled Exception Handler
+
+An Execution Tree's Environment may configure an **Unhandled Exception Handler**
+obeying `[ENV-HOOK-1]` (**Passive Hook**) to receive all `[CORE-FAIL-4]` #3
+escalations:
+
+* **Snapshot-Once Resolution**: Strands snapshots the Environment's **Unhandled
+  Exception Handler** once at each **Execution Tree**'s creation under
+  `[ENV-HOOK-1]` **Passive Hook Isolation** (falling back to host JVM
+  uncaught-exception handling on throws or missing/null returns).
+* **Invocation Inputs & Synchronous Delivery**: Receives the `[CORE-FAIL-4]` #3
+  origin category and the unwrapped escalated exception (`[CORE-FAIL-1]` #2)
+  without exposing live Scope or Strand handles. Escalations execute
+  synchronously **before** the triggering Scope exit, **Outcome-Less Managed
+  Execution** completion, or Execution Tree *Terminated* boundary completes.
+* **Default Routing**: When not explicitly configured (including in the built-in
+  minimal Environment per `[ENV-DEFAULT-2]`), escalations route to host JVM
+  uncaught-exception handling under `[ENV-HOOK-1]` **Passive Hook Isolation**
+  (catching and isolating any exception thrown by the host handler while
+  preserving thread interruption).
+
 ### `[ENV-SCHED-1]` Optional Custom Backing Executor
 
 An **Environment** (or **Single-Base Policy Overlay**) may supply an optional

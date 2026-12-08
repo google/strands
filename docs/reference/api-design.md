@@ -566,14 +566,38 @@ public abstract class Environment {
   public static Environment defaultEnvironment();
   @CheckReturnValue public static EnvironmentOverlayConfig configureOverlay();
 
+  public EventListener eventListener();                        // default: EventListener.EMPTY
+  public TimingMode timingMode();                              // default: TimingMode.OFF
   public Optional<ContextPropagationOperator> contextPropagationOperator(); // default: empty
-  public Optional<Executor> backingExecutor();                              // default: empty
+  public UnhandledExceptionHandler unhandledExceptionHandler(); // default: DEFAULT (host UEH)
+  public Optional<Executor> backingExecutor();                 // default: empty
+  protected Optional<StrandsInterop.ExecutionTreeHandle> findAmbientExecutionTree(); // default: empty
+
+  @FunctionalInterface
+  @ThreadSafe
+  public interface UnhandledExceptionHandler {
+    UnhandledExceptionHandler DEFAULT = ...;
+    void handle(UnhandledSource source, Throwable cause);
+  }
+
+  public enum UnhandledSource {
+    UNDELIVERED_CANCELLATION_CLEANUP_FAILURE,
+    COMPANION_ATTACHMENT_CLOSE_FAILURE,
+    UNDELIVERED_STRAND_OUTCOME,
+    UNHANDLED_CONTINUATION_SLICE_FAILURE
+  }
 }
 ```
 
-* **Active Accessors (`contextPropagationOperator()`, `backingExecutor()`)**:
-  Propagate throws synchronously and reject `null` returns with
-  `NullPointerException`.
+* **Passive vs. Active Accessor Fallbacks**: Passive accessors
+  (`eventListener()`, `timingMode()`, `unhandledExceptionHandler()`) are
+  snapshotted at most once at Execution Tree creation under `[ENV-HOOK-1]`
+  Passive Hook Isolation (`timingMode()` may be skipped when `eventListener()`
+  resolves to `EventListener.EMPTY`), catching throws and treating `null`
+  returns as each accessor's built-in default above. Active accessors
+  (`contextPropagationOperator()`, `backingExecutor()`,
+  `findAmbientExecutionTree()`) propagate throws synchronously and reject `null`
+  returns with `NullPointerException`.
 * **`backingExecutor()` (`[ENV-SCHED-1]`)**: Optional custom asynchronous
   backing `Executor` for the tree's Virtual Thread scheduler (default
   `Optional.empty()`). Launching an Execution Tree with a present
@@ -581,6 +605,16 @@ public abstract class Environment {
   parallel deployment override is active (checked before scheduling
   availability), or `UnsupportedOperationException` otherwise if custom Virtual
   Thread scheduling is unavailable (`[CORE-EXEC-1]`).
+* **`protected findAmbientExecutionTree()` (`[INTEROP-SPI-DISCOVERY-1]`)**:
+  `Environment` is an `abstract class` (not an `interface`) so this
+  out-of-Scope-only SPI hook can be `protected` — preventing external callers
+  from invoking it directly and routing every lookup exclusively through
+  `StrandsInterop.ambientExecutionTree([Environment])` after verifying
+  `!Strands.inScope()` (invoked per lookup rather than snapshotted at Execution
+  Tree creation). Subclasses in any package override this method; a custom
+  cross-package delegating `Environment` wrapper forwards via
+  `return StrandsInterop.ambientExecutionTree(delegate);` (the sole permitted
+  non-cyclic re-entrant call under `[ENV-HOOK-1]`).
 
 **Default `Environment` Discovery (`[ENV-DEFAULT-2]`):**
 `Environment.defaultEnvironment()` resolves lazily at most once per JVM via
@@ -685,4 +719,37 @@ public interface ContextPropagationOperator extends UnaryOperator<Runnable> {
   tracers release capture-time references cleanly (`[ENV-CTX-1]` #1–#2).
   Mutually exclusive with entering `wrapped.run()`, and never invoked on
   wrappers produced by `captureCurrent().apply(Runnable)`.
+
+### 9.3 `EventListener` & `TimingMode` (`[ENV-OBS-1]`)
+
+Passive Hook (`[ENV-HOOK-1]`). `EventListener.UNTIMED_NANOS` equals `-1L`;
+`EventListener.EMPTY` is the no-op singleton. **All methods on `EventListener`
+provide `default` no-op implementations** so future observability hooks remain
+source- and binary-compatible. Both explicit Scopes and Strands follow one
+symmetric 3-event lifecycle (**Created → [Active Entry] → Completed**,
+guaranteeing `created == completed`; details in `[ENV-OBS-1]`):
+
+| Callback | Fired When | Duration Argument |
+| :--- | :--- | :--- |
+| `scopeCreate()` | Explicit Scope created (synchronously rejected or conditionally refused launches emit 0 events) | — |
+| `scopeOpen(long delayNanos)` | Explicit Scope enters *Open* (omitted on short-circuited Top-Level Scopes) | Queue delay nanos on Top-Level Scopes, or `UNTIMED_NANOS` (inline Child Scopes & untimed trees) |
+| `scopeClose(long runtimeNanos)` | Explicit Scope reaches *Terminated* | Execution nanos if `scopeOpen` ran in a timed tree, else `UNTIMED_NANOS` |
+| `strandCreate()` | Any Strand created (synchronously rejected or conditionally refused launches emit 0 events) | — |
+| `strandStart(long delayNanos)` | Active Strand enters `RUNNING` (omitted on Immediate-Terminal Strands & `READY` Strands stopped before `RUNNING`) | Queue delay nanos on queued Strands, or `UNTIMED_NANOS` (non-queued & untimed trees) |
+| `strandComplete(long runtimeNanos, Strand.State state)` | Any Strand reaches Terminal `state` | Execution nanos if `strandStart` ran in a timed tree, else `UNTIMED_NANOS` |
+
+* **`TimingMode`**: `TimingMode.OFF` passes `UNTIMED_NANOS`; `TimingMode.FULL`
+  measures every timed explicit Scope and Active Strand phase (per the table
+  above); `TimingMode.SAMPLE` samples once per Execution Tree (approximately
+  `1 / 128` probability).
+
+### 9.4 `UnhandledExceptionHandler` & `UnhandledSource` (`[ENV-ERR-1]`)
+
+Passive Hook (`[ENV-HOOK-1]`) declared on `Environment` (§9.1) with `source`
+first and `cause` second (matching `Thread.UncaughtExceptionHandler`), receiving
+the unwrapped `cause` (`[CORE-FAIL-1]` #2) without exposing live Scope or Strand
+handles. `UnhandledExceptionHandler.DEFAULT` validates non-null `source` and
+`cause` (`NullPointerException`) and dispatches to
+`Thread.currentThread().getUncaughtExceptionHandler()` (falling back to
+`Thread.getDefaultUncaughtExceptionHandler()`, or `System.err` if null).
 

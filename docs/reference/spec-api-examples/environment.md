@@ -215,3 +215,161 @@ try {
 > `awaitTermination(...)`) before calling `customExecutor.shutdown()` and
 > `customExecutor.awaitTermination(...)`.
 
+---
+
+## 4. Passive Lifecycle Observability (`[ENV-OBS-1]`, `[ENV-HOOK-1]`)
+
+### `[ENV-OBS-1]` Lifecycle Counts vs. Execution Timing Milestones
+
+All methods on `EventListener` have `default` no-op implementations so listeners
+override only the milestones they care about. Exceptions thrown by a listener
+are isolated (**Passive Hook Isolation**, `[ENV-HOOK-1]`) and never disrupt
+execution or trigger `[ENV-ERR-1]`:
+
+```java
+AtomicInteger scopesCreated = new AtomicInteger();
+AtomicInteger scopesCompleted = new AtomicInteger();
+AtomicInteger strandsCreated = new AtomicInteger();
+AtomicInteger strandsStarted = new AtomicInteger();
+AtomicInteger strandsCompleted = new AtomicInteger();
+AtomicInteger timedSamples = new AtomicInteger();
+
+EventListener listener = new EventListener() {
+  @Override public void scopeCreate() { scopesCreated.incrementAndGet(); }
+  @Override public void scopeClose(long runtimeNanos) { scopesCompleted.incrementAndGet(); }
+
+  @Override
+  public void strandCreate() {
+    // Fires for EVERY Strand - including Immediate-Terminal Strands.
+    strandsCreated.incrementAndGet();
+  }
+
+  @Override
+  public void strandStart(long delayNanos) {
+    // Fires when an Active Strand enters RUNNING (omitted on Immediate-Terminal Strands
+    // and READY Strands stopped before RUNNING).
+    strandsStarted.incrementAndGet();
+  }
+
+  @Override
+  public void strandComplete(long runtimeNanos, Strand.State state) {
+    // Fires for EVERY Strand on reaching Terminal (after CANCELLING finishes).
+    strandsCompleted.incrementAndGet();
+    if (runtimeNanos != EventListener.UNTIMED_NANOS) {
+      timedSamples.incrementAndGet();
+    }
+  }
+};
+
+Environment observedEnv = new Environment() {
+  @Override public EventListener eventListener() { return listener; }
+  // Or TimingMode.SAMPLE for tree-coherent ~1/128 probabilistic sampling across all
+  // explicit Scopes and Active Strands that enter Active execution in the tree:
+  @Override public TimingMode timingMode() { return TimingMode.FULL; }
+};
+
+Strands.concurrent(observedEnv, () -> {
+  // Active Strand: emits strandCreate, strandStart(>= 0), strandComplete(>= 0, SUCCEEDED).
+  // Its implicit Child Scope does NOT emit separate scopeCreate/scopeClose events.
+  Strands.async(() -> "active").await();
+
+  // Explicit lexical Child Scope emits scopeCreate, scopeOpen(UNTIMED_NANOS), scopeClose(>= 0):
+  Strands.scope(() -> "explicit-child");
+
+  // Optional Immediate-Terminal fast path: when taken for an already-completed
+  // future, emits strandCreate + strandComplete(UNTIMED_NANOS, SUCCEEDED) with
+  // NO strandStart Active Entry milestone.
+  Strands.toStrand(CompletableFuture.completedFuture("fast")).await();
+  return null;
+}).get();
+
+assert scopesCreated.get() == 2 && scopesCompleted.get() == 2; // Top-Level + explicit Child
+assert strandsCreated.get() == 2 && strandsCompleted.get() == 2;
+// Under the optional Immediate-Terminal fast path, only the Active Strand recorded runtime:
+assert strandsStarted.get() == 1 && timedSamples.get() == 1;
+
+// Passive Hook Isolation ([ENV-HOOK-1]): exceptions thrown by an EventListener are
+// isolated without failing execution or invoking [ENV-ERR-1]:
+Environment throwingListenerEnv = Environment.configureOverlay()
+    .eventListener(new EventListener() {
+      @Override public void strandCreate() { throw new RuntimeException("observer-bug"); }
+    })
+    .overlay(Environment.defaultEnvironment());
+String unaffected =
+    Strands.concurrent(throwingListenerEnv, () -> Strands.async(() -> "unaffected").await()).get();
+assert "unaffected".equals(unaffected);
+```
+
+---
+
+## 5. Unhandled Exception Handler (`[ENV-ERR-1]`, `[CORE-FAIL-4]` #3)
+
+### `[ENV-ERR-1]` Receiving Out-of-Band Escalations Without Crashing
+
+All `Environment.UnhandledSource` escalation categories route unwrapped causes
+(`[CORE-FAIL-1]` #2) to `Environment.unhandledExceptionHandler()` (a **Passive
+Hook** per `[ENV-HOOK-1]` with `source` first, `cause` second):
+
+```java
+record Escalation(Environment.UnhandledSource source, Throwable cause) {}
+List<Escalation> escalations = new CopyOnWriteArrayList<>();
+
+Environment monitoredEnv = new Environment() {
+  @Override
+  public UnhandledExceptionHandler unhandledExceptionHandler() {
+    return (source, cause) -> escalations.add(new Escalation(source, cause));
+  }
+};
+
+Strands.concurrent(monitoredEnv, () -> {
+  // 1. UNDELIVERED_STRAND_OUTCOME: Undelivered Unassigned Strand
+  Strands.scope(() -> {
+    Strands.async(() -> "leaked");
+    return "scope-still-returns-normally";
+  });
+
+  // 2. UNDELIVERED_CANCELLATION_CLEANUP_FAILURE: Undelivered Cancel and Discard cleanup throw
+  Strands.scope(() -> {
+    CountDownLatch started = new CountDownLatch(1);
+    Strands.async(() -> {
+      try {
+        started.countDown();
+        new CountDownLatch(1).await(); // Suspend until Scope exit cancels this Strand.
+        return null;
+      } finally {
+        throw new IllegalStateException("cleanup-crash");
+      }
+    }).onScopeExitCancelAndDiscard();
+    // Suspend so the child Strand acquires the permit and enters its try-block before exit:
+    started.await();
+    return "scope-still-returns-normally";
+  });
+
+  return null;
+}).get();
+
+// escalations contains:
+// 1. (UNDELIVERED_STRAND_OUTCOME, UndeliveredStrandOutcomeException)
+// 2. (UNDELIVERED_CANCELLATION_CLEANUP_FAILURE, IllegalStateException("cleanup-crash"))
+// (COMPANION_ATTACHMENT_CLOSE_FAILURE and UNHANDLED_CONTINUATION_SLICE_FAILURE
+//  fire from StrandsInterop companion attachments and raw continuation slices)
+```
+
+---
+
+## Behaviors Intentionally Not Illustrated With Code
+
+The following normative rules in [`spec/environment.md`](../spec/environment.md) depend on JVM-global
+initialization state or thread-scheduling invariants and are intentionally
+verified via conformance tests rather than inline user-facing code snippets:
+
+* **`[ENV-DEFAULT-2]` Retained first-resolution failure caching & re-entrancy
+  rejection:** Retaining the cause of any failed first-resolution step and
+  throwing a fresh `IllegalStateException` wrapping it across subsequent
+  `Environment.defaultEnvironment()` calls, and rejecting re-entrant
+  `defaultEnvironment()` calls from inside provider discovery or instantiation.
+* **`[ENV-HOOK-1]` / `[ENV-SCHED-1]` Hook non-blocking & non-reentrancy
+  mandate:** Requiring `Environment` hooks (`[ENV-HOOK-1]`) and custom backing
+  `Executor` implementations (`[ENV-SCHED-1]`) not to block carrier threads or
+  reach a Suspension Point, re-enter Strands, or run tasks inline on the
+  submitting thread (flagged in the `Runnable::run` anti-pattern comment above).
