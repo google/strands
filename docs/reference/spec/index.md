@@ -16,7 +16,7 @@ and conformance tests.
 | **Multi-Strand Composition Specification** (`composition.md`) | `[COMP-*]` | *(planned)* |
 | [**Environment, Logical Context & Observability Specification**](environment.md) | `[ENV-HOOK-*]`, `[ENV-DEFAULT-*]`, `[ENV-CTX-*]`, `[ENV-OBS-*]`, `[ENV-ERR-*]`, `[ENV-SCHED-*]` | Environment discovery, overlays, logical context propagation, lifecycle observability, unhandled-error escalation, and backing executors. |
 | [**Cross-Runtime Interoperability SPI Specification**](interop-spi.md) | `[INTEROP-SPI-SCOPE-*]`, `[INTEROP-SPI-PAIRED-*]`, `[INTEROP-SPI-ATTACH-*]`, `[INTEROP-SPI-TOPLEVEL-*]`, `[INTEROP-SPI-DISCOVERY-*]` | Low-level SPI for bridging external runtimes into scopes, execution trees, companion attachments, and ambient tree discovery. |
-| **Streaming & Gatherers Specification** (`streams.md`) | `[STREAM-*]` | *(planned)* |
+| [**Streaming & Gatherers Specification**](streams.md) | `[STREAM-RULES-*]`, `[STREAM-EMIT-*]`, `[STREAM-ORDER-*]`, `[STREAM-GATHER-*]` | Emitted streams with backpressure, completion-order streams, and concurrent stream gatherers. |
 | **Testing Specification** (`testing.md`) | `[TEST-RULE-*]` | *(planned)* |
 
 *(Planned companion ecosystem adapter specifications — such as Kotlin Coroutines
@@ -34,7 +34,8 @@ remain the sole normative authority):
   (`[ENV-*]`)
 * [**Cross-Runtime Interop SPI Examples**](../spec-api-examples/interop-spi.md)
   (`[INTEROP-SPI-*]`)
-* **Streaming & Gatherers Examples** (`streams.md`, *planned*)
+* [**Streaming & Gatherers Examples**](../spec-api-examples/streams.md)
+  (`[STREAM-*]`)
 * **Multi-Strand Composition Examples** (`composition.md`, *planned*)
 * **Testing Harness Examples** (`testing.md`, *planned*)
 

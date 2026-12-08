@@ -4,7 +4,7 @@ This document specifies how the domain concepts and normative invariants in
 [`spec/core.md`](spec/core.md), `spec/composition.md`,
 [`spec/environment.md`](spec/environment.md),
 [`spec/interop-spi.md`](spec/interop-spi.md),
-`spec/streams.md`, and `spec/testing.md`
+[`spec/streams.md`](spec/streams.md), and `spec/testing.md`
 map onto concrete Java types, method signatures, exception contracts, and
 configuration hooks in Strands. Illustrative non-normative Java snippets for the
 locked specifications live in [`spec-api-examples/`](spec-api-examples/index.md).
@@ -32,7 +32,7 @@ tier:
    `Strands`, `Strand<T>`, `StrandsFuture<T>`, `Result<T>`, `Environment`,
    `EventListener`, `TimingMode`, `ContextPropagationOperator`, and
    `StrandsInterop`.
-2. **Core-Conserving Facilities** (`streams.md`,
+2. **Core-Conserving Facilities** ([`streams.md`](spec/streams.md),
    `composition.md`, `testing.md` — Scoped Streams, Concurrent Stream
    Gatherers, Multi-Strand Composition, and the external JUnit 4 testing harness
    built strictly on Foundation invariants) → Java surface: `StrandStreams`,
@@ -131,7 +131,7 @@ Ordered from everyday application APIs to specialized hooks and interop SPI:
 | **§3–§4. Strands, Await & Observe** | `Strands` (`async`, `toStrand`, `shield`), `Strand<T>`, `Strand.State`, `Task`, `VoidTask`, `Transform`, `EmitterTask` | [`spec/core.md`](spec/core.md) |
 | **§5. Outcomes & `Result<T>`** | `Result<T>` (`Ok`, `Failed`), `FailedTaskException`, `ScopeShutdownException`, `UndeliveredStrandOutcomeException` | [`spec/core.md`](spec/core.md) |
 | **§6. Multi-Strand Composition** | `StrandCompositions` (`allSuccessful`, `firstSuccessful`, `allCompleted`) | `spec/composition.md` |
-| **§7. Streams & Gatherers** | `StrandStreams`, `Emitter<T>`, `EmitterStreamConfig`, `StrandGatherers`, `GathererConfig` | `spec/streams.md` |
+| **§7. Streams & Gatherers** | `StrandStreams`, `Emitter<T>`, `EmitterStreamConfig`, `StrandGatherers`, `GathererConfig` | [`spec/streams.md`](spec/streams.md) |
 | **§8. JUnit 4 Testing Harness** | `StrandsRule` (`@StrandsRule.InStrand`), `StrandsRuleConfig`, `StrandsAsserts` | `spec/testing.md` |
 | **§9. Environment & Hooks** | `Environment`, `EnvironmentOverlayConfig`, `EnvironmentProvider`, `ContextPropagationOperator`, `EventListener`, `TimingMode` | [`spec/environment.md`](spec/environment.md) |
 | **§10. Cross-Runtime Interop SPI** | `StrandsInterop` (`ScopeHandle`, `ExecutionTreeHandle`, `Attachment`, `AttachmentFactory`) | [`spec/interop-spi.md`](spec/interop-spi.md) |
@@ -556,6 +556,93 @@ and `ifFailed` take non-throwing `Consumer` as lightweight taps per §1.2 #9.
 | **Chaining: Failure Recovery** | `Result<T> recover(Transform<? super Throwable, ? extends T, X>) throws X`<br>`Result<T> recover(Class<E>, Transform<? super E, ? extends T, X>) throws X`<br>`Result<T> recover(Predicate<? super Throwable>, Transform<? super Throwable, ? extends T, X>) throws X`<br>`Result<T> flatRecover(...)` *(same 3 filter forms returning `? extends Result<? extends T>`)* | On matching failure, passes the caught exception (typed `E` for `Class<E>`, `Throwable` otherwise) to the recovery transform; `recover` wraps returned `T` into `Ok`, while `flatRecover` incorporates returned `Result`. Returns `this` on `Ok` or non-matching failure. |
 | **Chaining: Selective Rethrow** | `@CanIgnoreReturnValue Result<T> throwIf(Class<E>) throws E`<br>`@CanIgnoreReturnValue Result<T> throwIf(Class<E>, Function<? super E, ? extends X>) throws X`<br>`@CanIgnoreReturnValue Result<T> throwIf(Predicate<? super Throwable>, Function<? super Throwable, ? extends X>) throws X` | On matching failure, rethrows the matched `E` directly (1-arg) or throws the exception returned by the function (2-arg); returns `this` on `Ok` or non-matching failure. |
 | **Terminal Unwrappers (`get*` & `fold`)** | `T get()`<br>`T getOrDefault(T defaultValue)`<br>`T getOrElse(Transform<? super Throwable, ? extends T, X>) throws X`<br>`T getOrThrow(Function<? super Throwable, ? extends X>) throws X`<br>`R fold(Transform<? super T, ? extends R, X>, Transform<? super Throwable, ? extends R, Y>) throws X, Y` | Exit `Result<T>` directly to `T` (or `R`): `get()` throws `FailedTaskException.wrap(failure())`; `getOrDefault` / `getOrElse` return fallback `T`; `getOrThrow` throws translated `X`; `fold` collapses both branches into `R`. |
+
+---
+
+## 7. Streaming & Concurrent Gatherers API (`[STREAM-*]`)
+
+Both `StrandStreams.fromEmitter` and `StrandGatherers` follow §1.2's **Two-Road
+Recipe vs. Instantiation** convention. Strands-owned **Scoped Streams**
+(`StrandStreams.fromEmitter` and `StrandStreams.inCompletionOrder`) are strictly
+sequential single-traversal streams (`[STREAM-RULES-1]` #2–#3):
+`Stream.parallel()` synchronously throws `UnsupportedOperationException`;
+off-Scope pulls, overlapping pulls, second traversals, and starting a traversal
+after `close()` synchronously throw `IllegalStateException`; and interrupting a
+consumer thread at a suspending pull restores interrupt status and throws
+`FailedTaskException.wrap(InterruptedException)`.
+
+### 7.1 Emitted Streams (`StrandStreams.fromEmitter`, `[STREAM-EMIT-1..4]`)
+
+```java
+public final class StrandStreams {
+  public static <T extends @Nullable Object> Stream<T> fromEmitter(
+      EmitterTask<T, ? extends Throwable> producer);
+  @CheckReturnValue
+  public static EmitterStreamConfig configureEmittedStream();
+}
+
+@CheckReturnValue
+@ThreadSafe
+public final class EmitterStreamConfig {
+  public EmitterStreamConfig buffer(int size); // default: 32
+  public <T extends @Nullable Object> Stream<T> fromEmitter(
+      EmitterTask<T, ? extends Throwable> producer);
+}
+
+@FunctionalInterface
+public interface Emitter<T extends @Nullable Object> {
+  void emit(T element) throws InterruptedException;
+}
+```
+
+* **`EmitterStreamConfig`**: Immutable, Scope-independent recipe with
+  `buffer(int size)` (`size >= 1`, default `32`, else
+  `IllegalArgumentException`) and `fromEmitter(...)`, which instantiates a
+  sequential `Stream<T>` bound to the current *Open* Scope and starts its
+  producer Strand eagerly (`[STREAM-EMIT-1..4]`).
+* **Producer & `Stream.close()` Surface (`[STREAM-EMIT-1..4]`)**:
+  * `emitter.emit(T)` is callable from the Producer Child Scope or its
+    Descendant Scopes (else `IllegalStateException`) and preserves `null`
+    elements.
+  * `Stream.close()` is unscoped, synchronously rejects self-close from inside
+    the Producer Child Scope or its Descendant Scopes (`IllegalStateException`),
+    and otherwise cancels and joins the producer until Terminal without throwing
+    `FailedTaskException` (preserving caller interrupt status and routing
+    unexpected cleanup failures through the Owning Scope per `[STREAM-EMIT-4]`).
+  * During **stream consumption** (terminal operations, `iterator()`, or
+    `spliterator()` pulls — never from `Stream.close()`), unhandled producer
+    exceptions (after draining prior buffered elements) are thrown via
+    `FailedTaskException.wrap` (`[STREAM-EMIT-3]`; pull interruption follows §7
+    above).
+
+### 7.2 Completion-Order Streams (`StrandStreams.inCompletionOrder`, `[STREAM-ORDER-1]`)
+
+```java
+// On StrandStreams:
+@SafeVarargs
+public static <T extends @Nullable Object> Stream<Strand<T>> inCompletionOrder(
+    Strand<T>... candidates);
+public static <T extends @Nullable Object> Stream<Strand<T>> inCompletionOrder(
+    Iterable<Strand<T>> candidates);
+```
+
+* Pure, non-mutating **Scoped Stream** over a snapshotted finite sequence of
+  distinct visible Strands (`Strand<T>` is invariant so the return type stays a
+  wildcard-free `Stream<Strand<T>>`; no `Stream<Strand<T>>` overload).
+* Accepts empty candidate sequences (returning an empty stream); following §1.2
+  #6, rejects `null` collections or elements (`NullPointerException`), duplicate
+  Strand identities (`IllegalArgumentException`), out-of-*Open*-Scope calls
+  (`IllegalStateException`), and invisible candidates
+  (`IllegalArgumentException`).
+* Yields each Strand once in FIFO completion order without mutating candidates,
+  and `close()` is non-blocking (`[STREAM-ORDER-1]`).
+
+> [!NOTE]
+> **Caller Accounting Warning:** Because `StrandStreams.inCompletionOrder` is
+> strictly non-mutating, direct callers remain responsible for awaiting,
+> observing, or cancelling (`cancel()` / `onScopeExitCancelAndDiscard()`) every
+> supplied Strand before its Owning Scope exits to avoid
+> `UndeliveredStrandOutcomeException`.
 
 ---
 
