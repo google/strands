@@ -2,7 +2,7 @@
 
 This document specifies how the domain concepts and normative invariants in
 [`spec/core.md`](spec/core.md), `spec/composition.md`,
-`spec/environment.md`,
+[`spec/environment.md`](spec/environment.md),
 `spec/interop-spi.md`,
 `spec/streams.md`, and `spec/testing.md`
 map onto concrete Java types, method signatures, exception contracts, and
@@ -26,7 +26,7 @@ in [`spec/core.md`](spec/core.md)); this document binds Java types onto each
 tier:
 
 1. **Foundation** ([`core.md`](spec/core.md),
-   `environment.md`,
+   [`environment.md`](spec/environment.md),
    `interop-spi.md` — Execution Trees, Scopes, Strands,
    Outcomes, Environment hooks, and Cross-Runtime Interop SPI) → Java surface:
    `Strands`, `Strand<T>`, `StrandsFuture<T>`, `Result<T>`, `Environment`,
@@ -130,7 +130,7 @@ Ordered from everyday application APIs to specialized hooks and interop SPI:
 | **§6. Multi-Strand Composition** | `StrandCompositions` (`allSuccessful`, `firstSuccessful`, `allCompleted`) | `spec/composition.md` |
 | **§7. Streams & Gatherers** | `StrandStreams`, `Emitter<T>`, `EmitterStreamConfig`, `StrandGatherers`, `GathererConfig` | `spec/streams.md` |
 | **§8. JUnit 4 Testing Harness** | `StrandsRule` (`@StrandsRule.InStrand`), `StrandsRuleConfig`, `StrandsAsserts` | `spec/testing.md` |
-| **§9. Environment & Hooks** | `Environment`, `EnvironmentOverlayConfig`, `EnvironmentProvider`, `ContextPropagationOperator`, `EventListener`, `TimingMode` | `spec/environment.md` |
+| **§9. Environment & Hooks** | `Environment`, `EnvironmentOverlayConfig`, `EnvironmentProvider`, `ContextPropagationOperator`, `EventListener`, `TimingMode` | [`spec/environment.md`](spec/environment.md) |
 | **§10. Cross-Runtime Interop SPI** | `StrandsInterop` (`ScopeHandle`, `ExecutionTreeHandle`, `Attachment`, `AttachmentFactory`) | `spec/interop-spi.md` |
 
 ---
@@ -548,4 +548,141 @@ and `ifFailed` take non-throwing `Consumer` as lightweight taps per §1.2 #9.
 | **Chaining: Failure Recovery** | `Result<T> recover(Transform<? super Throwable, ? extends T, X>) throws X`<br>`Result<T> recover(Class<E>, Transform<? super E, ? extends T, X>) throws X`<br>`Result<T> recover(Predicate<? super Throwable>, Transform<? super Throwable, ? extends T, X>) throws X`<br>`Result<T> flatRecover(...)` *(same 3 filter forms returning `? extends Result<? extends T>`)* | On matching failure, passes the caught exception (typed `E` for `Class<E>`, `Throwable` otherwise) to the recovery transform; `recover` wraps returned `T` into `Ok`, while `flatRecover` incorporates returned `Result`. Returns `this` on `Ok` or non-matching failure. |
 | **Chaining: Selective Rethrow** | `@CanIgnoreReturnValue Result<T> throwIf(Class<E>) throws E`<br>`@CanIgnoreReturnValue Result<T> throwIf(Class<E>, Function<? super E, ? extends X>) throws X`<br>`@CanIgnoreReturnValue Result<T> throwIf(Predicate<? super Throwable>, Function<? super Throwable, ? extends X>) throws X` | On matching failure, rethrows the matched `E` directly (1-arg) or throws the exception returned by the function (2-arg); returns `this` on `Ok` or non-matching failure. |
 | **Terminal Unwrappers (`get*` & `fold`)** | `T get()`<br>`T getOrDefault(T defaultValue)`<br>`T getOrElse(Transform<? super Throwable, ? extends T, X>) throws X`<br>`T getOrThrow(Function<? super Throwable, ? extends X>) throws X`<br>`R fold(Transform<? super T, ? extends R, X>, Transform<? super Throwable, ? extends R, Y>) throws X, Y` | Exit `Result<T>` directly to `T` (or `R`): `get()` throws `FailedTaskException.wrap(failure())`; `getOrDefault` / `getOrElse` return fallback `T`; `getOrThrow` throws translated `X`; `fold` collapses both branches into `R`. |
+
+---
+
+## 9. `Environment`, Discovery, Context, Observability & UEH (`[ENV-*]`)
+
+### 9.1 `Environment`, Discovery, Backing Executor & Single-Base Policy Overlays (`[ENV-DEFAULT-1..2]`, `[ENV-SCHED-1]`)
+
+`Environment` is the immutable per-Execution-Tree configuration base class
+(`[ENV-DEFAULT-1]`, `[ENV-HOOK-1]`):
+
+```java
+@ThreadSafe
+public abstract class Environment {
+  protected Environment() {}
+
+  public static Environment defaultEnvironment();
+  @CheckReturnValue public static EnvironmentOverlayConfig configureOverlay();
+
+  public Optional<ContextPropagationOperator> contextPropagationOperator(); // default: empty
+  public Optional<Executor> backingExecutor();                              // default: empty
+}
+```
+
+* **Active Accessors (`contextPropagationOperator()`, `backingExecutor()`)**:
+  Propagate throws synchronously and reject `null` returns with
+  `NullPointerException`.
+* **`backingExecutor()` (`[ENV-SCHED-1]`)**: Optional custom asynchronous
+  backing `Executor` for the tree's Virtual Thread scheduler (default
+  `Optional.empty()`). Launching an Execution Tree with a present
+  `backingExecutor()` fails closed with `IllegalStateException` if the unsafe
+  parallel deployment override is active (checked before scheduling
+  availability), or `UnsupportedOperationException` otherwise if custom Virtual
+  Thread scheduling is unavailable (`[CORE-EXEC-1]`).
+
+**Default `Environment` Discovery (`[ENV-DEFAULT-2]`):**
+`Environment.defaultEnvironment()` resolves lazily at most once per JVM via
+`java.util.ServiceLoader`. Classpath providers register `public` classes
+implementing `EnvironmentProvider` with a public no-argument constructor under
+`META-INF/services/com.google.async.strands.EnvironmentProvider`; JPMS named
+modules register via `provides` with either a public no-argument constructor or
+a `public static <ConcreteProvider> provider()` factory returning the concrete
+`EnvironmentProvider` subtype (so `ServiceLoader.Provider#type()` preserves its
+class name for system-property selection):
+
+```java
+@ThreadSafe
+public interface EnvironmentProvider {
+  enum Priority { PLATFORM, FRAMEWORK, APPLICATION }
+  Priority priority();
+  Environment get();
+}
+```
+
+* **System Property Override**:
+  `-Dcom.google.async.strands.defaultEnvironmentProvider` selects either
+  `"none"` (built-in minimal `Environment`) or a registered
+  `EnvironmentProvider` FQCN; unset or blank/whitespace-only is unoverridden.
+* **Registration & Precedence Bindings**: Unoverridden discovery validates
+  `META-INF/services/com.google.async.strands.EnvironmentProvider` and JPMS
+  `provides` registrations (`EnvironmentProvider.Priority`: `APPLICATION` >
+  `FRAMEWORK` > `PLATFORM`) and rejects misdeclared `Environment` services
+  (under either `META-INF/services/com.google.async.strands.Environment` or JPMS
+  `provides`) and `ServiceConfigurationError`.
+* **Failure & Re-Entrancy Bindings**: Resolution errors (including re-entrant
+  `Environment.defaultEnvironment()` calls during resolution, which immediately
+  poison resolution even if caught, causing the outer call to fail with a fresh
+  `IllegalStateException` wrapping the retained failure) throw
+  `IllegalStateException`; any first-resolution failure is retained and
+  reported as a fresh `IllegalStateException` wrapping the retained cause on
+  all subsequent lookups (`[ENV-DEFAULT-2]`).
+
+**Single-Base Policy Overlay (`Environment.configureOverlay()`):** Follows the
+Two-Road recipe pattern (§1.2) for `[ENV-DEFAULT-1]`:
+
+```java
+@CheckReturnValue
+@ThreadSafe
+public final class EnvironmentOverlayConfig {
+  public EnvironmentOverlayConfig timingMode(TimingMode timingMode);
+  public EnvironmentOverlayConfig eventListener(EventListener eventListener);
+  public EnvironmentOverlayConfig unhandledExceptionHandler(
+      Environment.UnhandledExceptionHandler handler);
+  public EnvironmentOverlayConfig backingExecutor(Executor backingExecutor);
+  public EnvironmentOverlayConfig defaultBackingExecutor();
+  public Environment overlay(Environment base);
+}
+```
+
+* Every knob rejects `null` (`NullPointerException`), and all four knobs support
+  explicit reset to built-in defaults (`TimingMode.OFF`, `EventListener.EMPTY`,
+  `UnhandledExceptionHandler.DEFAULT`, `defaultBackingExecutor()`).
+* `.overlay(Environment base)` validates `base != null` and returns an immutable
+  `Environment` replacing configured knobs and forwarding unconfigured knobs —
+  plus the atomic platform bundle (`contextPropagationOperator()`,
+  `findAmbientExecutionTree()`, and `StrandsInterop.AttachmentFactory`) —
+  directly to `base` (replace-or-forward only; no multi-listener teeing in v1).
+
+### 9.2 `ContextPropagationOperator` (`[ENV-CTX-1]`)
+
+Active Hook (`[ENV-HOOK-1]`) applied to newly started Managed Execution Virtual
+Threads and deferred continuations:
+
+```java
+@FunctionalInterface
+@ThreadSafe
+public interface ContextPropagationOperator extends UnaryOperator<Runnable> {
+  static ContextPropagationOperator identity();
+  @Override Runnable apply(Runnable runnable);
+  default ContextPropagationOperator captureCurrent();
+  default void discard(Runnable wrapped);
+}
+```
+
+* `apply(Runnable)`: Captures Logical Context on the calling thread and returns
+  a non-null wrapper that installs it around the target `Runnable` and restores
+  the previous context unconditionally before returning (returning `null` from
+  `apply`, or passing `null` to `identity().apply`, throws
+  `NullPointerException`).
+* `captureCurrent()`: Captures a reusable non-null **Logical Context Snapshot**
+  for deferred execution (`StrandsInterop` `ScopeHandle`; returning `null` or
+  passing `null` to the default snapshot's `apply` throws
+  `NullPointerException`). The default implementation invokes `apply(Runnable)`
+  once on the calling thread over an internal delegating trampoline and reuses
+  that wrapped `Runnable` across zero or more (potentially concurrent or
+  suspension-interleaved) deferred executions; operators whose `apply` returns a
+  one-shot, reference-counted, or non-reentrant/non-thread-safe `Runnable` must
+  override `captureCurrent()` to snapshot once and construct a fresh,
+  non-discard-requiring wrapper on each `apply(Runnable)` call (`[ENV-CTX-1]`
+  #2).
+* `discard(Runnable)`: Optional release hook (default validates `wrapped !=
+  null` with `NullPointerException` and performs no other work, preserving
+  `@FunctionalInterface`) called at most once on unexecuted **direct**
+  `this.apply(Runnable)` results (for example, pre-cancelled, synchronously
+  failed, or post-capture conditionally refused launches) so reference-counted
+  tracers release capture-time references cleanly (`[ENV-CTX-1]` #1–#2).
+  Mutually exclusive with entering `wrapped.run()`, and never invoked on
+  wrappers produced by `captureCurrent().apply(Runnable)`.
 

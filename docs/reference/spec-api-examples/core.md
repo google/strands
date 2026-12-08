@@ -540,7 +540,7 @@ conformance tests rather than inline user-facing code snippets:
   Exact ordering of pre-cancel check (`discard`), Logical Context install,
   body + Scope Exit Join, unconditional context restore, and **Terminal** /
   *Terminated* publication (individual observables are illustrated across
-  `core.md` and `environment.md`).
+  `core.md` and [`environment.md`](environment.md)).
 * **`[CORE-SCOPE-2]` Bounded Runtime Retention:** Releasing runtime tracking
   references to Terminal Strands with no remaining Scope-exit obligation
   (Delivered, `Await and Report` in *Succeeded* excluding undelivered
