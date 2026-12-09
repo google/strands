@@ -15,7 +15,9 @@
  */
 
 /** A structured concurrency library for Java with a single-execution guarantee between Strands. */
+@CheckReturnValue
 @NullMarked
 package com.google.async.strands;
 
+import com.google.errorprone.annotations.CheckReturnValue;
 import org.jspecify.annotations.NullMarked;

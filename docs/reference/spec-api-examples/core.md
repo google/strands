@@ -499,6 +499,15 @@ Result<String> syntheticFailure = Result.ofFailure(new IOException("unavailable"
 assertThrows(
     IllegalStateException.class,
     () -> syntheticFailure.getOrThrow(e -> new IllegalStateException("fetch failed", e)));
+
+// Exhaustive switch pattern matching over Result.Ok / Result.Failed, propagating
+// unmatched failures via Result.Failed.asWrappedException():
+boolean exists =
+    switch (Strands.async(this::statEntry).awaitResultCancellingAfter(Duration.ofMillis(50))) {
+      case Result.Ok(_) -> true;
+      case Result.Failed(FileNotFoundException _) -> false;
+      case Result.Failed<?> f -> throw f.asWrappedException();
+    };
 ```
 
 ### `[CORE-FAIL-4]` Absorbed `InterruptedException` vs. Suppressed Cleanup Failures While `CANCELLING`
