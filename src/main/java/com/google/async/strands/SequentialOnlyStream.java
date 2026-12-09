@@ -18,29 +18,47 @@ package com.google.async.strands;
 
 import static java.util.Objects.requireNonNull;
 
-import com.google.errorprone.annotations.concurrent.GuardedBy;
-import java.util.ArrayDeque;
-import java.util.ArrayList;
-import java.util.Collections;
 import java.util.Comparator;
-import java.util.IdentityHashMap;
+import java.util.DoubleSummaryStatistics;
+import java.util.IntSummaryStatistics;
 import java.util.Iterator;
 import java.util.List;
+import java.util.LongSummaryStatistics;
 import java.util.Optional;
-import java.util.Set;
+import java.util.OptionalDouble;
+import java.util.OptionalInt;
+import java.util.OptionalLong;
+import java.util.PrimitiveIterator;
 import java.util.Spliterator;
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.locks.Condition;
-import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
 import java.util.function.BinaryOperator;
 import java.util.function.Consumer;
+import java.util.function.DoubleBinaryOperator;
 import java.util.function.DoubleConsumer;
+import java.util.function.DoubleFunction;
+import java.util.function.DoublePredicate;
+import java.util.function.DoubleToIntFunction;
+import java.util.function.DoubleToLongFunction;
+import java.util.function.DoubleUnaryOperator;
 import java.util.function.Function;
+import java.util.function.IntBinaryOperator;
 import java.util.function.IntConsumer;
 import java.util.function.IntFunction;
+import java.util.function.IntPredicate;
+import java.util.function.IntToDoubleFunction;
+import java.util.function.IntToLongFunction;
+import java.util.function.IntUnaryOperator;
+import java.util.function.LongBinaryOperator;
 import java.util.function.LongConsumer;
+import java.util.function.LongFunction;
+import java.util.function.LongPredicate;
+import java.util.function.LongToDoubleFunction;
+import java.util.function.LongToIntFunction;
+import java.util.function.LongUnaryOperator;
+import java.util.function.ObjDoubleConsumer;
+import java.util.function.ObjIntConsumer;
+import java.util.function.ObjLongConsumer;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.function.ToDoubleFunction;
@@ -56,9 +74,9 @@ import java.util.stream.StreamSupport;
 import org.jspecify.annotations.Nullable;
 
 /**
- * Delegating {@link Stream} wrapper enforcing strictly sequential evaluation across intermediate
- * object stream operations by synchronously throwing {@link UnsupportedOperationException} on
- * {@link #parallel()}.
+ * Delegating {@link Stream} wrapper enforcing strictly sequential evaluation across all
+ * intermediate object and primitive stream operations by synchronously throwing {@link
+ * UnsupportedOperationException} on {@link #parallel()}.
  *
  * <p>Backed directly by a {@link Spliterator} (wrapped in a sequential JDK stream via {@link
  * StreamSupport#stream(Spliterator, boolean)}) and a pipeline-shared {@link CloseState} that owns
@@ -68,181 +86,8 @@ import org.jspecify.annotations.Nullable;
  * concurrent closers wait uninterruptibly for full teardown completion, and post-close operations
  * on any stage fail fast with {@link IllegalStateException}.
  */
-final class SequentialOnlyStream<T extends @Nullable Object> implements Stream<T> {
-
-  private static final String PARALLEL_UNSUPPORTED_MESSAGE =
-      "Scoped streams do not support parallel execution.";
-  // TODO(b/592207036): Replace with sequential primitive stream wrappers.
-  private static final String PRIMITIVE_STREAMS_UNSUPPORTED_MESSAGE =
-      "Primitive sequential stream wrappers are not yet supported.";
-  private static final String STREAM_LINKED_OR_CONSUMED_MESSAGE =
-      "Stream has already been operated upon or closed.";
-
-  /**
-   * Shared per-pipeline close synchronization state that owns all registered {@code onClose}
-   * handlers (running them at most once in registration order with suppressed-exception composition
-   * outside the lock), blocks concurrent {@link #close()} callers uninterruptibly until teardown
-   * completes, rejects {@link #onClose(Runnable)} fast once closing begins without deadlocking
-   * against in-flight teardown, and rejects post-close operations on any stage with {@link
-   * IllegalStateException}.
-   */
-  private static final class CloseState {
-    private final @Nullable Runnable preCloseCheck;
-    private final ReentrantLock lock = new ReentrantLock();
-    private final Condition closeDone = lock.newCondition();
-
-    // Written only under lock; volatile for lock-free fast-path checks in checkNotClosing().
-    private volatile boolean closing;
-
-    @GuardedBy("lock")
-    private @Nullable Thread closingThread;
-
-    @GuardedBy("lock")
-    private @Nullable ArrayList<Runnable> closeHandlers;
-
-    CloseState(@Nullable Runnable initialOnClose, @Nullable Runnable preCloseCheck) {
-      ArrayList<Runnable> handlers = new ArrayList<>();
-      if (initialOnClose != null) {
-        handlers.add(initialOnClose);
-      }
-      this.closeHandlers = handlers;
-      this.preCloseCheck = preCloseCheck;
-    }
-
-    void checkNotClosing() {
-      if (closing) {
-        throw new IllegalStateException("Stream has already been closed.");
-      }
-    }
-
-    void addCloseHandler(Runnable closeHandler) {
-      lock.lock();
-      try {
-        ArrayList<Runnable> handlers = closeHandlers;
-        if (handlers == null) {
-          throw new IllegalStateException("Stream has already been closed.");
-        }
-        handlers.add(closeHandler);
-      } finally {
-        lock.unlock();
-      }
-    }
-
-    void close() {
-      if (preCloseCheck != null) {
-        preCloseCheck.run();
-      }
-      // Hold lock only for O(1) state transitions (never across handler execution) so concurrent
-      // onClose() from an unwound producer or helper thread fails fast without deadlock.
-      ArrayList<Runnable> handlersToRun = null;
-      Thread self = Thread.currentThread();
-      lock.lock();
-      try {
-        if (closeHandlers != null) {
-          closing = true;
-          closingThread = self;
-          handlersToRun = closeHandlers;
-          closeHandlers = null;
-        } else {
-          while (closingThread != null && closingThread != self) {
-            closeDone.awaitUninterruptibly();
-          }
-        }
-      } finally {
-        lock.unlock();
-      }
-      if (handlersToRun == null) {
-        return;
-      }
-      Throwable primary = null;
-      try {
-        for (Runnable handler : handlersToRun) {
-          try {
-            handler.run();
-          } catch (Throwable t) {
-            if (primary == null) {
-              primary = t;
-            } else {
-              addSuppressedSafely(primary, t);
-            }
-          }
-        }
-      } finally {
-        lock.lock();
-        try {
-          closingThread = null;
-          closeDone.signalAll();
-        } finally {
-          lock.unlock();
-        }
-      }
-      if (primary != null) {
-        if (primary instanceof RuntimeException runtimeException) {
-          throw runtimeException;
-        }
-        if (primary instanceof Error error) {
-          throw error;
-        }
-        throw new AssertionError(primary);
-      }
-    }
-
-    // Reference identity is intentional: Throwable deduplication and cycle checks use identity.
-    @SuppressWarnings("ReferenceEquality")
-    private static void addSuppressedSafely(Throwable primary, Throwable secondary) {
-      if (primary == secondary) {
-        return;
-      }
-      try {
-        for (Throwable existing : primary.getSuppressed()) {
-          if (existing == secondary) {
-            return;
-          }
-        }
-        if (isReachable(secondary, primary)) {
-          return;
-        }
-        primary.addSuppressed(secondary);
-      } catch (Throwable ignored) {
-        // Match OpenJDK Streams.composeWithExceptions: keep remaining close handlers running.
-      }
-    }
-
-    // Reference identity is intentional: Throwable reachability graphs are keyed by identity.
-    @SuppressWarnings("ReferenceEquality")
-    private static boolean isReachable(Throwable start, Throwable target) {
-      Set<Throwable> visited = Collections.newSetFromMap(new IdentityHashMap<>());
-      ArrayDeque<Throwable> stack = new ArrayDeque<>();
-      visited.add(start);
-      stack.push(start);
-      while (!stack.isEmpty()) {
-        Throwable node = stack.pop();
-        Throwable cause = node.getCause();
-        if (cause != null) {
-          if (cause == target) {
-            return true;
-          }
-          if (visited.add(cause)) {
-            stack.push(cause);
-          }
-        }
-        for (Throwable sup : node.getSuppressed()) {
-          if (sup == target) {
-            return true;
-          }
-          if (visited.add(sup)) {
-            stack.push(sup);
-          }
-        }
-      }
-      return false;
-    }
-  }
-
-  private final Stream<T> delegate;
-  private final CloseState closeState;
-  private final boolean ordered;
-  private final AtomicBoolean linkedOrConsumed = new AtomicBoolean();
+final class SequentialOnlyStream<T extends @Nullable Object>
+    extends AbstractSequentialStream<T, Stream<T>> implements Stream<T> {
 
   /**
    * Creates a sequential-only stream backed by {@code sourceSpliterator}.
@@ -257,40 +102,41 @@ final class SequentialOnlyStream<T extends @Nullable Object> implements Stream<T
       Spliterator<T> sourceSpliterator,
       @Nullable Runnable onClose,
       @Nullable Runnable preCloseCheck) {
-    requireNonNull(sourceSpliterator, "sourceSpliterator");
-    this.delegate = StreamSupport.stream(sourceSpliterator, /* parallel= */ false);
-    this.closeState = new CloseState(onClose, preCloseCheck);
-    this.ordered = (sourceSpliterator.characteristics() & Spliterator.ORDERED) != 0;
+    super(
+        StreamSupport.stream(
+            requireNonNull(sourceSpliterator, "sourceSpliterator"), /* parallel= */ false),
+        new CloseState(onClose, preCloseCheck),
+        (sourceSpliterator.characteristics() & Spliterator.ORDERED) != 0);
   }
 
-  private SequentialOnlyStream(Stream<T> delegate, CloseState closeState, boolean ordered) {
-    this.delegate = delegate;
-    this.closeState = closeState;
-    this.ordered = ordered;
+  SequentialOnlyStream(Stream<T> delegate, CloseState closeState, boolean ordered) {
+    super(delegate, closeState, ordered);
   }
 
-  private Stream<T> claimDelegate() {
-    closeState.checkNotClosing();
-    if (!linkedOrConsumed.compareAndSet(false, true)) {
-      throw new IllegalStateException(STREAM_LINKED_OR_CONSUMED_MESSAGE);
-    }
-    return delegate;
+  static IntStream wrapInt(IntStream delegate, CloseState closeState, boolean ordered) {
+    return new SequentialOnlyIntStream(delegate, closeState, ordered);
   }
 
-  private Stream<T> requireOpenAndUnlinked() {
-    closeState.checkNotClosing();
-    if (linkedOrConsumed.get()) {
-      throw new IllegalStateException(STREAM_LINKED_OR_CONSUMED_MESSAGE);
-    }
+  static LongStream wrapLong(LongStream delegate, CloseState closeState, boolean ordered) {
+    return new SequentialOnlyLongStream(delegate, closeState, ordered);
+  }
+
+  static DoubleStream wrapDouble(DoubleStream delegate, CloseState closeState, boolean ordered) {
+    return new SequentialOnlyDoubleStream(delegate, closeState, ordered);
+  }
+
+  @Override
+  Stream<T> self() {
     return this;
   }
 
-  private <R extends @Nullable Object> Stream<R> wrap(Stream<R> next, boolean nextOrdered) {
+  @Override
+  Stream<T> wrap(Stream<T> next, boolean nextOrdered) {
     return new SequentialOnlyStream<>(next, closeState, nextOrdered);
   }
 
-  private <R extends @Nullable Object> Stream<R> wrap(Stream<R> next) {
-    return wrap(next, ordered);
+  private <R extends @Nullable Object> Stream<R> wrapTyped(Stream<R> next) {
+    return wrapObject(next);
   }
 
   @Override
@@ -302,67 +148,76 @@ final class SequentialOnlyStream<T extends @Nullable Object> implements Stream<T
   @Override
   public <R extends @Nullable Object> Stream<R> map(Function<? super T, ? extends R> mapper) {
     requireNonNull(mapper, "mapper");
-    return wrap(claimDelegate().map(mapper));
+    return wrapTyped(claimDelegate().map(mapper));
   }
 
   @Override
   public IntStream mapToInt(ToIntFunction<? super T> mapper) {
-    throw new UnsupportedOperationException(PRIMITIVE_STREAMS_UNSUPPORTED_MESSAGE);
+    requireNonNull(mapper, "mapper");
+    return wrapInt(claimDelegate().mapToInt(mapper));
   }
 
   @Override
   public LongStream mapToLong(ToLongFunction<? super T> mapper) {
-    throw new UnsupportedOperationException(PRIMITIVE_STREAMS_UNSUPPORTED_MESSAGE);
+    requireNonNull(mapper, "mapper");
+    return wrapLong(claimDelegate().mapToLong(mapper));
   }
 
   @Override
   public DoubleStream mapToDouble(ToDoubleFunction<? super T> mapper) {
-    throw new UnsupportedOperationException(PRIMITIVE_STREAMS_UNSUPPORTED_MESSAGE);
+    requireNonNull(mapper, "mapper");
+    return wrapDouble(claimDelegate().mapToDouble(mapper));
   }
 
   @Override
   public <R extends @Nullable Object> Stream<R> flatMap(
       Function<? super T, ? extends @Nullable Stream<? extends R>> mapper) {
     requireNonNull(mapper, "mapper");
-    return wrap(claimDelegate().flatMap(mapper));
+    return wrapTyped(claimDelegate().flatMap(mapper));
   }
 
   @Override
   public IntStream flatMapToInt(Function<? super T, ? extends @Nullable IntStream> mapper) {
-    throw new UnsupportedOperationException(PRIMITIVE_STREAMS_UNSUPPORTED_MESSAGE);
+    requireNonNull(mapper, "mapper");
+    return wrapInt(claimDelegate().flatMapToInt(mapper));
   }
 
   @Override
   public LongStream flatMapToLong(Function<? super T, ? extends @Nullable LongStream> mapper) {
-    throw new UnsupportedOperationException(PRIMITIVE_STREAMS_UNSUPPORTED_MESSAGE);
+    requireNonNull(mapper, "mapper");
+    return wrapLong(claimDelegate().flatMapToLong(mapper));
   }
 
   @Override
   public DoubleStream flatMapToDouble(
       Function<? super T, ? extends @Nullable DoubleStream> mapper) {
-    throw new UnsupportedOperationException(PRIMITIVE_STREAMS_UNSUPPORTED_MESSAGE);
+    requireNonNull(mapper, "mapper");
+    return wrapDouble(claimDelegate().flatMapToDouble(mapper));
   }
 
   @Override
   public <R extends @Nullable Object> Stream<R> mapMulti(
       BiConsumer<? super T, ? super Consumer<R>> mapper) {
     requireNonNull(mapper, "mapper");
-    return wrap(claimDelegate().mapMulti(mapper));
+    return wrapTyped(claimDelegate().mapMulti(mapper));
   }
 
   @Override
   public IntStream mapMultiToInt(BiConsumer<? super T, ? super IntConsumer> mapper) {
-    throw new UnsupportedOperationException(PRIMITIVE_STREAMS_UNSUPPORTED_MESSAGE);
+    requireNonNull(mapper, "mapper");
+    return wrapInt(claimDelegate().mapMultiToInt(mapper));
   }
 
   @Override
   public LongStream mapMultiToLong(BiConsumer<? super T, ? super LongConsumer> mapper) {
-    throw new UnsupportedOperationException(PRIMITIVE_STREAMS_UNSUPPORTED_MESSAGE);
+    requireNonNull(mapper, "mapper");
+    return wrapLong(claimDelegate().mapMultiToLong(mapper));
   }
 
   @Override
   public DoubleStream mapMultiToDouble(BiConsumer<? super T, ? super DoubleConsumer> mapper) {
-    throw new UnsupportedOperationException(PRIMITIVE_STREAMS_UNSUPPORTED_MESSAGE);
+    requireNonNull(mapper, "mapper");
+    return wrapDouble(claimDelegate().mapMultiToDouble(mapper));
   }
 
   @Override
@@ -389,17 +244,13 @@ final class SequentialOnlyStream<T extends @Nullable Object> implements Stream<T
 
   @Override
   public Stream<T> limit(long maxSize) {
-    if (maxSize < 0) {
-      throw new IllegalArgumentException(Long.toString(maxSize));
-    }
+    checkNonNegative(maxSize);
     return wrap(claimDelegate().limit(maxSize));
   }
 
   @Override
   public Stream<T> skip(long n) {
-    if (n < 0) {
-      throw new IllegalArgumentException(Long.toString(n));
-    }
+    checkNonNegative(n);
     if (n == 0) {
       return requireOpenAndUnlinked();
     }
@@ -421,7 +272,7 @@ final class SequentialOnlyStream<T extends @Nullable Object> implements Stream<T
   @Override
   public <R extends @Nullable Object> Stream<R> gather(Gatherer<? super T, ?, R> gatherer) {
     requireNonNull(gatherer, "gatherer");
-    return wrap(claimDelegate().gather(gatherer));
+    return wrapTyped(claimDelegate().gather(gatherer));
   }
 
   @Override
@@ -545,44 +396,6 @@ final class SequentialOnlyStream<T extends @Nullable Object> implements Stream<T
     return new NonSplittingSpliterator<>(claimDelegate().spliterator());
   }
 
-  @Override
-  public boolean isParallel() {
-    return false;
-  }
-
-  @Override
-  public Stream<T> sequential() {
-    return this;
-  }
-
-  @Override
-  public Stream<T> parallel() {
-    throw new UnsupportedOperationException(PARALLEL_UNSUPPORTED_MESSAGE);
-  }
-
-  @Override
-  public Stream<T> unordered() {
-    if (!ordered) {
-      return requireOpenAndUnlinked();
-    }
-    return wrap(claimDelegate().unordered(), /* nextOrdered= */ false);
-  }
-
-  @Override
-  public Stream<T> onClose(Runnable closeHandler) {
-    requireNonNull(closeHandler, "closeHandler");
-    if (linkedOrConsumed.get()) {
-      throw new IllegalStateException(STREAM_LINKED_OR_CONSUMED_MESSAGE);
-    }
-    closeState.addCloseHandler(closeHandler);
-    return this;
-  }
-
-  @Override
-  public void close() {
-    closeState.close();
-  }
-
   private static final class NonSplittingSpliterator<T extends @Nullable Object>
       implements Spliterator<T> {
     private final Spliterator<T> delegate;
@@ -626,6 +439,834 @@ final class SequentialOnlyStream<T extends @Nullable Object> implements Stream<T
     @Override
     public @Nullable Comparator<? super T> getComparator() {
       return delegate.getComparator();
+    }
+  }
+
+  private static final class NonSplittingOfInt implements Spliterator.OfInt {
+    private final Spliterator.OfInt delegate;
+
+    NonSplittingOfInt(Spliterator.OfInt delegate) {
+      this.delegate = delegate;
+    }
+
+    @Override
+    public Spliterator.@Nullable OfInt trySplit() {
+      return null;
+    }
+
+    @Override
+    public boolean tryAdvance(IntConsumer action) {
+      requireNonNull(action, "action");
+      return delegate.tryAdvance(action);
+    }
+
+    @Override
+    public boolean tryAdvance(Consumer<? super Integer> action) {
+      requireNonNull(action, "action");
+      return delegate.tryAdvance(action);
+    }
+
+    @Override
+    public void forEachRemaining(IntConsumer action) {
+      requireNonNull(action, "action");
+      delegate.forEachRemaining(action);
+    }
+
+    @Override
+    public void forEachRemaining(Consumer<? super Integer> action) {
+      requireNonNull(action, "action");
+      delegate.forEachRemaining(action);
+    }
+
+    @Override
+    public long estimateSize() {
+      return delegate.estimateSize();
+    }
+
+    @Override
+    public long getExactSizeIfKnown() {
+      return delegate.getExactSizeIfKnown();
+    }
+
+    @Override
+    public int characteristics() {
+      return delegate.characteristics() & ~Spliterator.SUBSIZED;
+    }
+
+    @Override
+    public @Nullable Comparator<? super Integer> getComparator() {
+      return delegate.getComparator();
+    }
+  }
+
+  private static final class NonSplittingOfLong implements Spliterator.OfLong {
+    private final Spliterator.OfLong delegate;
+
+    NonSplittingOfLong(Spliterator.OfLong delegate) {
+      this.delegate = delegate;
+    }
+
+    @Override
+    public Spliterator.@Nullable OfLong trySplit() {
+      return null;
+    }
+
+    @Override
+    public boolean tryAdvance(LongConsumer action) {
+      requireNonNull(action, "action");
+      return delegate.tryAdvance(action);
+    }
+
+    @Override
+    public boolean tryAdvance(Consumer<? super Long> action) {
+      requireNonNull(action, "action");
+      return delegate.tryAdvance(action);
+    }
+
+    @Override
+    public void forEachRemaining(LongConsumer action) {
+      requireNonNull(action, "action");
+      delegate.forEachRemaining(action);
+    }
+
+    @Override
+    public void forEachRemaining(Consumer<? super Long> action) {
+      requireNonNull(action, "action");
+      delegate.forEachRemaining(action);
+    }
+
+    @Override
+    public long estimateSize() {
+      return delegate.estimateSize();
+    }
+
+    @Override
+    public long getExactSizeIfKnown() {
+      return delegate.getExactSizeIfKnown();
+    }
+
+    @Override
+    public int characteristics() {
+      return delegate.characteristics() & ~Spliterator.SUBSIZED;
+    }
+
+    @Override
+    public @Nullable Comparator<? super Long> getComparator() {
+      return delegate.getComparator();
+    }
+  }
+
+  private static final class NonSplittingOfDouble implements Spliterator.OfDouble {
+    private final Spliterator.OfDouble delegate;
+
+    NonSplittingOfDouble(Spliterator.OfDouble delegate) {
+      this.delegate = delegate;
+    }
+
+    @Override
+    public Spliterator.@Nullable OfDouble trySplit() {
+      return null;
+    }
+
+    @Override
+    public boolean tryAdvance(DoubleConsumer action) {
+      requireNonNull(action, "action");
+      return delegate.tryAdvance(action);
+    }
+
+    @Override
+    public boolean tryAdvance(Consumer<? super Double> action) {
+      requireNonNull(action, "action");
+      return delegate.tryAdvance(action);
+    }
+
+    @Override
+    public void forEachRemaining(DoubleConsumer action) {
+      requireNonNull(action, "action");
+      delegate.forEachRemaining(action);
+    }
+
+    @Override
+    public void forEachRemaining(Consumer<? super Double> action) {
+      requireNonNull(action, "action");
+      delegate.forEachRemaining(action);
+    }
+
+    @Override
+    public long estimateSize() {
+      return delegate.estimateSize();
+    }
+
+    @Override
+    public long getExactSizeIfKnown() {
+      return delegate.getExactSizeIfKnown();
+    }
+
+    @Override
+    public int characteristics() {
+      return delegate.characteristics() & ~Spliterator.SUBSIZED;
+    }
+
+    @Override
+    public @Nullable Comparator<? super Double> getComparator() {
+      return delegate.getComparator();
+    }
+  }
+
+  private static final class SequentialOnlyIntStream
+      extends AbstractSequentialStream<Integer, IntStream> implements IntStream {
+
+    SequentialOnlyIntStream(IntStream delegate, CloseState closeState, boolean ordered) {
+      super(delegate, closeState, ordered);
+    }
+
+    @Override
+    IntStream self() {
+      return this;
+    }
+
+    @Override
+    IntStream wrap(IntStream next, boolean nextOrdered) {
+      return new SequentialOnlyIntStream(next, closeState, nextOrdered);
+    }
+
+    @Override
+    public IntStream filter(IntPredicate predicate) {
+      requireNonNull(predicate, "predicate");
+      return wrap(claimDelegate().filter(predicate));
+    }
+
+    @Override
+    public IntStream map(IntUnaryOperator mapper) {
+      requireNonNull(mapper, "mapper");
+      return wrap(claimDelegate().map(mapper));
+    }
+
+    @Override
+    public <U extends @Nullable Object> Stream<U> mapToObj(IntFunction<? extends U> mapper) {
+      requireNonNull(mapper, "mapper");
+      return wrapObject(claimDelegate().mapToObj(mapper));
+    }
+
+    @Override
+    public LongStream mapToLong(IntToLongFunction mapper) {
+      requireNonNull(mapper, "mapper");
+      return wrapLong(claimDelegate().mapToLong(mapper));
+    }
+
+    @Override
+    public DoubleStream mapToDouble(IntToDoubleFunction mapper) {
+      requireNonNull(mapper, "mapper");
+      return wrapDouble(claimDelegate().mapToDouble(mapper));
+    }
+
+    @Override
+    public IntStream flatMap(IntFunction<? extends IntStream> mapper) {
+      requireNonNull(mapper, "mapper");
+      return wrap(claimDelegate().flatMap(mapper));
+    }
+
+    @Override
+    public IntStream mapMulti(IntMapMultiConsumer mapper) {
+      requireNonNull(mapper, "mapper");
+      return wrap(claimDelegate().mapMulti(mapper));
+    }
+
+    @Override
+    public IntStream distinct() {
+      return wrap(claimDelegate().distinct());
+    }
+
+    @Override
+    public IntStream sorted() {
+      return wrap(claimDelegate().sorted(), /* nextOrdered= */ true);
+    }
+
+    @Override
+    public IntStream peek(IntConsumer action) {
+      requireNonNull(action, "action");
+      return wrap(claimDelegate().peek(action));
+    }
+
+    @Override
+    public IntStream limit(long maxSize) {
+      checkNonNegative(maxSize);
+      return wrap(claimDelegate().limit(maxSize));
+    }
+
+    @Override
+    public IntStream skip(long n) {
+      checkNonNegative(n);
+      if (n == 0) {
+        return requireOpenAndUnlinked();
+      }
+      return wrap(claimDelegate().skip(n));
+    }
+
+    @Override
+    public IntStream takeWhile(IntPredicate predicate) {
+      requireNonNull(predicate, "predicate");
+      return wrap(claimDelegate().takeWhile(predicate));
+    }
+
+    @Override
+    public IntStream dropWhile(IntPredicate predicate) {
+      requireNonNull(predicate, "predicate");
+      return wrap(claimDelegate().dropWhile(predicate));
+    }
+
+    @Override
+    public void forEach(IntConsumer action) {
+      requireNonNull(action, "action");
+      claimDelegate().forEach(action);
+    }
+
+    @Override
+    public void forEachOrdered(IntConsumer action) {
+      requireNonNull(action, "action");
+      claimDelegate().forEachOrdered(action);
+    }
+
+    @Override
+    public int[] toArray() {
+      return claimDelegate().toArray();
+    }
+
+    @Override
+    public int reduce(int identity, IntBinaryOperator op) {
+      requireNonNull(op, "op");
+      return claimDelegate().reduce(identity, op);
+    }
+
+    @Override
+    public OptionalInt reduce(IntBinaryOperator op) {
+      requireNonNull(op, "op");
+      return claimDelegate().reduce(op);
+    }
+
+    @Override
+    public <R extends @Nullable Object> R collect(
+        Supplier<R> supplier, ObjIntConsumer<R> accumulator, BiConsumer<R, R> combiner) {
+      requireNonNull(supplier, "supplier");
+      requireNonNull(accumulator, "accumulator");
+      requireNonNull(combiner, "combiner");
+      return claimDelegate().collect(supplier, accumulator, combiner);
+    }
+
+    @Override
+    public int sum() {
+      return claimDelegate().sum();
+    }
+
+    @Override
+    public OptionalInt min() {
+      return claimDelegate().min();
+    }
+
+    @Override
+    public OptionalInt max() {
+      return claimDelegate().max();
+    }
+
+    @Override
+    public long count() {
+      return claimDelegate().count();
+    }
+
+    @Override
+    public OptionalDouble average() {
+      return claimDelegate().average();
+    }
+
+    @Override
+    public IntSummaryStatistics summaryStatistics() {
+      return claimDelegate().summaryStatistics();
+    }
+
+    @Override
+    public boolean anyMatch(IntPredicate predicate) {
+      requireNonNull(predicate, "predicate");
+      return claimDelegate().anyMatch(predicate);
+    }
+
+    @Override
+    public boolean allMatch(IntPredicate predicate) {
+      requireNonNull(predicate, "predicate");
+      return claimDelegate().allMatch(predicate);
+    }
+
+    @Override
+    public boolean noneMatch(IntPredicate predicate) {
+      requireNonNull(predicate, "predicate");
+      return claimDelegate().noneMatch(predicate);
+    }
+
+    @Override
+    public OptionalInt findFirst() {
+      return claimDelegate().findFirst();
+    }
+
+    @Override
+    public OptionalInt findAny() {
+      return claimDelegate().findAny();
+    }
+
+    @Override
+    public LongStream asLongStream() {
+      return wrapLong(claimDelegate().asLongStream());
+    }
+
+    @Override
+    public DoubleStream asDoubleStream() {
+      return wrapDouble(claimDelegate().asDoubleStream());
+    }
+
+    @Override
+    public Stream<Integer> boxed() {
+      return wrapObject(claimDelegate().boxed());
+    }
+
+    @Override
+    public PrimitiveIterator.OfInt iterator() {
+      return claimDelegate().iterator();
+    }
+
+    @Override
+    public Spliterator.OfInt spliterator() {
+      return new NonSplittingOfInt(claimDelegate().spliterator());
+    }
+  }
+
+  private static final class SequentialOnlyLongStream
+      extends AbstractSequentialStream<Long, LongStream> implements LongStream {
+
+    SequentialOnlyLongStream(LongStream delegate, CloseState closeState, boolean ordered) {
+      super(delegate, closeState, ordered);
+    }
+
+    @Override
+    LongStream self() {
+      return this;
+    }
+
+    @Override
+    LongStream wrap(LongStream next, boolean nextOrdered) {
+      return new SequentialOnlyLongStream(next, closeState, nextOrdered);
+    }
+
+    @Override
+    public LongStream filter(LongPredicate predicate) {
+      requireNonNull(predicate, "predicate");
+      return wrap(claimDelegate().filter(predicate));
+    }
+
+    @Override
+    public LongStream map(LongUnaryOperator mapper) {
+      requireNonNull(mapper, "mapper");
+      return wrap(claimDelegate().map(mapper));
+    }
+
+    @Override
+    public <U extends @Nullable Object> Stream<U> mapToObj(LongFunction<? extends U> mapper) {
+      requireNonNull(mapper, "mapper");
+      return wrapObject(claimDelegate().mapToObj(mapper));
+    }
+
+    @Override
+    public IntStream mapToInt(LongToIntFunction mapper) {
+      requireNonNull(mapper, "mapper");
+      return wrapInt(claimDelegate().mapToInt(mapper));
+    }
+
+    @Override
+    public DoubleStream mapToDouble(LongToDoubleFunction mapper) {
+      requireNonNull(mapper, "mapper");
+      return wrapDouble(claimDelegate().mapToDouble(mapper));
+    }
+
+    @Override
+    public LongStream flatMap(LongFunction<? extends LongStream> mapper) {
+      requireNonNull(mapper, "mapper");
+      return wrap(claimDelegate().flatMap(mapper));
+    }
+
+    @Override
+    public LongStream mapMulti(LongMapMultiConsumer mapper) {
+      requireNonNull(mapper, "mapper");
+      return wrap(claimDelegate().mapMulti(mapper));
+    }
+
+    @Override
+    public LongStream distinct() {
+      return wrap(claimDelegate().distinct());
+    }
+
+    @Override
+    public LongStream sorted() {
+      return wrap(claimDelegate().sorted(), /* nextOrdered= */ true);
+    }
+
+    @Override
+    public LongStream peek(LongConsumer action) {
+      requireNonNull(action, "action");
+      return wrap(claimDelegate().peek(action));
+    }
+
+    @Override
+    public LongStream limit(long maxSize) {
+      checkNonNegative(maxSize);
+      return wrap(claimDelegate().limit(maxSize));
+    }
+
+    @Override
+    public LongStream skip(long n) {
+      checkNonNegative(n);
+      if (n == 0) {
+        return requireOpenAndUnlinked();
+      }
+      return wrap(claimDelegate().skip(n));
+    }
+
+    @Override
+    public LongStream takeWhile(LongPredicate predicate) {
+      requireNonNull(predicate, "predicate");
+      return wrap(claimDelegate().takeWhile(predicate));
+    }
+
+    @Override
+    public LongStream dropWhile(LongPredicate predicate) {
+      requireNonNull(predicate, "predicate");
+      return wrap(claimDelegate().dropWhile(predicate));
+    }
+
+    @Override
+    public void forEach(LongConsumer action) {
+      requireNonNull(action, "action");
+      claimDelegate().forEach(action);
+    }
+
+    @Override
+    public void forEachOrdered(LongConsumer action) {
+      requireNonNull(action, "action");
+      claimDelegate().forEachOrdered(action);
+    }
+
+    @Override
+    public long[] toArray() {
+      return claimDelegate().toArray();
+    }
+
+    @Override
+    public long reduce(long identity, LongBinaryOperator op) {
+      requireNonNull(op, "op");
+      return claimDelegate().reduce(identity, op);
+    }
+
+    @Override
+    public OptionalLong reduce(LongBinaryOperator op) {
+      requireNonNull(op, "op");
+      return claimDelegate().reduce(op);
+    }
+
+    @Override
+    public <R extends @Nullable Object> R collect(
+        Supplier<R> supplier, ObjLongConsumer<R> accumulator, BiConsumer<R, R> combiner) {
+      requireNonNull(supplier, "supplier");
+      requireNonNull(accumulator, "accumulator");
+      requireNonNull(combiner, "combiner");
+      return claimDelegate().collect(supplier, accumulator, combiner);
+    }
+
+    @Override
+    public long sum() {
+      return claimDelegate().sum();
+    }
+
+    @Override
+    public OptionalLong min() {
+      return claimDelegate().min();
+    }
+
+    @Override
+    public OptionalLong max() {
+      return claimDelegate().max();
+    }
+
+    @Override
+    public long count() {
+      return claimDelegate().count();
+    }
+
+    @Override
+    public OptionalDouble average() {
+      return claimDelegate().average();
+    }
+
+    @Override
+    public LongSummaryStatistics summaryStatistics() {
+      return claimDelegate().summaryStatistics();
+    }
+
+    @Override
+    public boolean anyMatch(LongPredicate predicate) {
+      requireNonNull(predicate, "predicate");
+      return claimDelegate().anyMatch(predicate);
+    }
+
+    @Override
+    public boolean allMatch(LongPredicate predicate) {
+      requireNonNull(predicate, "predicate");
+      return claimDelegate().allMatch(predicate);
+    }
+
+    @Override
+    public boolean noneMatch(LongPredicate predicate) {
+      requireNonNull(predicate, "predicate");
+      return claimDelegate().noneMatch(predicate);
+    }
+
+    @Override
+    public OptionalLong findFirst() {
+      return claimDelegate().findFirst();
+    }
+
+    @Override
+    public OptionalLong findAny() {
+      return claimDelegate().findAny();
+    }
+
+    @Override
+    public DoubleStream asDoubleStream() {
+      return wrapDouble(claimDelegate().asDoubleStream());
+    }
+
+    @Override
+    public Stream<Long> boxed() {
+      return wrapObject(claimDelegate().boxed());
+    }
+
+    @Override
+    public PrimitiveIterator.OfLong iterator() {
+      return claimDelegate().iterator();
+    }
+
+    @Override
+    public Spliterator.OfLong spliterator() {
+      return new NonSplittingOfLong(claimDelegate().spliterator());
+    }
+  }
+
+  private static final class SequentialOnlyDoubleStream
+      extends AbstractSequentialStream<Double, DoubleStream> implements DoubleStream {
+
+    SequentialOnlyDoubleStream(DoubleStream delegate, CloseState closeState, boolean ordered) {
+      super(delegate, closeState, ordered);
+    }
+
+    @Override
+    DoubleStream self() {
+      return this;
+    }
+
+    @Override
+    DoubleStream wrap(DoubleStream next, boolean nextOrdered) {
+      return new SequentialOnlyDoubleStream(next, closeState, nextOrdered);
+    }
+
+    @Override
+    public DoubleStream filter(DoublePredicate predicate) {
+      requireNonNull(predicate, "predicate");
+      return wrap(claimDelegate().filter(predicate));
+    }
+
+    @Override
+    public DoubleStream map(DoubleUnaryOperator mapper) {
+      requireNonNull(mapper, "mapper");
+      return wrap(claimDelegate().map(mapper));
+    }
+
+    @Override
+    public <U extends @Nullable Object> Stream<U> mapToObj(DoubleFunction<? extends U> mapper) {
+      requireNonNull(mapper, "mapper");
+      return wrapObject(claimDelegate().mapToObj(mapper));
+    }
+
+    @Override
+    public IntStream mapToInt(DoubleToIntFunction mapper) {
+      requireNonNull(mapper, "mapper");
+      return wrapInt(claimDelegate().mapToInt(mapper));
+    }
+
+    @Override
+    public LongStream mapToLong(DoubleToLongFunction mapper) {
+      requireNonNull(mapper, "mapper");
+      return wrapLong(claimDelegate().mapToLong(mapper));
+    }
+
+    @Override
+    public DoubleStream flatMap(DoubleFunction<? extends DoubleStream> mapper) {
+      requireNonNull(mapper, "mapper");
+      return wrap(claimDelegate().flatMap(mapper));
+    }
+
+    @Override
+    public DoubleStream mapMulti(DoubleMapMultiConsumer mapper) {
+      requireNonNull(mapper, "mapper");
+      return wrap(claimDelegate().mapMulti(mapper));
+    }
+
+    @Override
+    public DoubleStream distinct() {
+      return wrap(claimDelegate().distinct());
+    }
+
+    @Override
+    public DoubleStream sorted() {
+      return wrap(claimDelegate().sorted(), /* nextOrdered= */ true);
+    }
+
+    @Override
+    public DoubleStream peek(DoubleConsumer action) {
+      requireNonNull(action, "action");
+      return wrap(claimDelegate().peek(action));
+    }
+
+    @Override
+    public DoubleStream limit(long maxSize) {
+      checkNonNegative(maxSize);
+      return wrap(claimDelegate().limit(maxSize));
+    }
+
+    @Override
+    public DoubleStream skip(long n) {
+      checkNonNegative(n);
+      if (n == 0) {
+        return requireOpenAndUnlinked();
+      }
+      return wrap(claimDelegate().skip(n));
+    }
+
+    @Override
+    public DoubleStream takeWhile(DoublePredicate predicate) {
+      requireNonNull(predicate, "predicate");
+      return wrap(claimDelegate().takeWhile(predicate));
+    }
+
+    @Override
+    public DoubleStream dropWhile(DoublePredicate predicate) {
+      requireNonNull(predicate, "predicate");
+      return wrap(claimDelegate().dropWhile(predicate));
+    }
+
+    @Override
+    public void forEach(DoubleConsumer action) {
+      requireNonNull(action, "action");
+      claimDelegate().forEach(action);
+    }
+
+    @Override
+    public void forEachOrdered(DoubleConsumer action) {
+      requireNonNull(action, "action");
+      claimDelegate().forEachOrdered(action);
+    }
+
+    @Override
+    public double[] toArray() {
+      return claimDelegate().toArray();
+    }
+
+    @Override
+    public double reduce(double identity, DoubleBinaryOperator op) {
+      requireNonNull(op, "op");
+      return claimDelegate().reduce(identity, op);
+    }
+
+    @Override
+    public OptionalDouble reduce(DoubleBinaryOperator op) {
+      requireNonNull(op, "op");
+      return claimDelegate().reduce(op);
+    }
+
+    @Override
+    public <R extends @Nullable Object> R collect(
+        Supplier<R> supplier, ObjDoubleConsumer<R> accumulator, BiConsumer<R, R> combiner) {
+      requireNonNull(supplier, "supplier");
+      requireNonNull(accumulator, "accumulator");
+      requireNonNull(combiner, "combiner");
+      return claimDelegate().collect(supplier, accumulator, combiner);
+    }
+
+    @Override
+    public double sum() {
+      return claimDelegate().sum();
+    }
+
+    @Override
+    public OptionalDouble min() {
+      return claimDelegate().min();
+    }
+
+    @Override
+    public OptionalDouble max() {
+      return claimDelegate().max();
+    }
+
+    @Override
+    public long count() {
+      return claimDelegate().count();
+    }
+
+    @Override
+    public OptionalDouble average() {
+      return claimDelegate().average();
+    }
+
+    @Override
+    public DoubleSummaryStatistics summaryStatistics() {
+      return claimDelegate().summaryStatistics();
+    }
+
+    @Override
+    public boolean anyMatch(DoublePredicate predicate) {
+      requireNonNull(predicate, "predicate");
+      return claimDelegate().anyMatch(predicate);
+    }
+
+    @Override
+    public boolean allMatch(DoublePredicate predicate) {
+      requireNonNull(predicate, "predicate");
+      return claimDelegate().allMatch(predicate);
+    }
+
+    @Override
+    public boolean noneMatch(DoublePredicate predicate) {
+      requireNonNull(predicate, "predicate");
+      return claimDelegate().noneMatch(predicate);
+    }
+
+    @Override
+    public OptionalDouble findFirst() {
+      return claimDelegate().findFirst();
+    }
+
+    @Override
+    public OptionalDouble findAny() {
+      return claimDelegate().findAny();
+    }
+
+    @Override
+    public Stream<Double> boxed() {
+      return wrapObject(claimDelegate().boxed());
+    }
+
+    @Override
+    public PrimitiveIterator.OfDouble iterator() {
+      return claimDelegate().iterator();
+    }
+
+    @Override
+    public Spliterator.OfDouble spliterator() {
+      return new NonSplittingOfDouble(claimDelegate().spliterator());
     }
   }
 }
