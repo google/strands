@@ -14,7 +14,7 @@ design rationale and Kotlin Coroutines comparisons in
 * [Environment, Logical Context & Observability](environment.md) (`[ENV-*]`)
 * [Cross-Runtime Interoperability SPI](interop-spi.md) (`[INTEROP-SPI-*]`)
 * [Streaming & Gatherers](streams.md) (`[STREAM-*]`)
-* Testing (`testing.md`, `[TEST-RULE-*]`)
+* [Testing](testing.md) (`[TEST-RULE-*]`)
 
 ---
 

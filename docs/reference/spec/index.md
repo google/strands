@@ -17,7 +17,7 @@ and conformance tests.
 | [**Environment, Logical Context & Observability Specification**](environment.md) | `[ENV-HOOK-*]`, `[ENV-DEFAULT-*]`, `[ENV-CTX-*]`, `[ENV-OBS-*]`, `[ENV-ERR-*]`, `[ENV-SCHED-*]` | Environment discovery, overlays, logical context propagation, lifecycle observability, unhandled-error escalation, and backing executors. |
 | [**Cross-Runtime Interoperability SPI Specification**](interop-spi.md) | `[INTEROP-SPI-SCOPE-*]`, `[INTEROP-SPI-PAIRED-*]`, `[INTEROP-SPI-ATTACH-*]`, `[INTEROP-SPI-TOPLEVEL-*]`, `[INTEROP-SPI-DISCOVERY-*]` | Low-level SPI for bridging external runtimes into scopes, execution trees, companion attachments, and ambient tree discovery. |
 | [**Streaming & Gatherers Specification**](streams.md) | `[STREAM-RULES-*]`, `[STREAM-EMIT-*]`, `[STREAM-ORDER-*]`, `[STREAM-GATHER-*]` | Emitted streams with backpressure, completion-order streams, and concurrent stream gatherers. |
-| **Testing Specification** (`testing.md`) | `[TEST-RULE-*]` | *(planned)* |
+| [**Testing Specification**](testing.md) | `[TEST-RULE-*]` | Isolated test execution trees, scoped test opt-in, safety timeouts, failure assertions, and unhandled-error capture. |
 
 *(Planned companion ecosystem adapter specifications — such as Kotlin Coroutines
 and RxJava 3 interoperability — will be added to this index as those adapters
@@ -38,7 +38,8 @@ remain the sole normative authority):
   (`[STREAM-*]`)
 * [**Multi-Strand Composition Examples**](../spec-api-examples/composition.md)
   (`[COMP-*]`)
-* **Testing Harness Examples** (`testing.md`, *planned*)
+* [**Testing Harness Examples**](../spec-api-examples/testing.md)
+  (`[TEST-RULE-*]`)
 
 ## Related Documentation
 

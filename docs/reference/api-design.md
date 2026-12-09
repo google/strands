@@ -4,7 +4,7 @@ This document specifies how the domain concepts and normative invariants in
 [`spec/core.md`](spec/core.md), [`spec/composition.md`](spec/composition.md),
 [`spec/environment.md`](spec/environment.md),
 [`spec/interop-spi.md`](spec/interop-spi.md),
-[`spec/streams.md`](spec/streams.md), and `spec/testing.md`
+[`spec/streams.md`](spec/streams.md), and [`spec/testing.md`](spec/testing.md)
 map onto concrete Java types, method signatures, exception contracts, and
 configuration hooks in Strands. Illustrative non-normative Java snippets for the
 locked specifications live in [`spec-api-examples/`](spec-api-examples/index.md).
@@ -33,10 +33,10 @@ tier:
    `EventListener`, `TimingMode`, `ContextPropagationOperator`, and
    `StrandsInterop`.
 2. **Core-Conserving Facilities** ([`streams.md`](spec/streams.md),
-   [`composition.md`](spec/composition.md), `testing.md` — Scoped Streams,
-   Concurrent Stream Gatherers, Multi-Strand Composition, and the external
-   JUnit 4 testing harness built strictly on Foundation invariants) → Java
-   surface: `StrandStreams`, `StrandGatherers`, `StrandCompositions`,
+   [`composition.md`](spec/composition.md), [`testing.md`](spec/testing.md) —
+   Scoped Streams, Concurrent Stream Gatherers, Multi-Strand Composition, and
+   the external JUnit 4 testing harness built strictly on Foundation invariants)
+   → Java surface: `StrandStreams`, `StrandGatherers`, `StrandCompositions`,
    `StrandsRule`, `StrandsRuleConfig`, and `StrandsAsserts`.
 3. **Ecosystem Adapters** *(planned `interop-*.md` — language and framework
    bridges built on Foundation + Interop SPI)*.
@@ -132,7 +132,7 @@ Ordered from everyday application APIs to specialized hooks and interop SPI:
 | **§5. Outcomes & `Result<T>`** | `Result<T>` (`Ok`, `Failed`), `FailedTaskException`, `ScopeShutdownException`, `UndeliveredStrandOutcomeException` | [`spec/core.md`](spec/core.md) |
 | **§6. Multi-Strand Composition** | `StrandCompositions` (`allSuccessful`, `firstSuccessful`, `allCompleted`) | [`spec/composition.md`](spec/composition.md) |
 | **§7. Streams & Gatherers** | `StrandStreams`, `Emitter<T>`, `EmitterStreamConfig`, `StrandGatherers`, `GathererConfig` | [`spec/streams.md`](spec/streams.md) |
-| **§8. JUnit 4 Testing Harness** | `StrandsRule` (`@StrandsRule.InStrand`), `StrandsRuleConfig`, `StrandsAsserts` | `spec/testing.md` |
+| **§8. JUnit 4 Testing Harness** | `StrandsRule` (`@StrandsRule.InStrand`), `StrandsRuleConfig`, `StrandsAsserts` | [`spec/testing.md`](spec/testing.md) |
 | **§9. Environment & Hooks** | `Environment`, `EnvironmentOverlayConfig`, `EnvironmentProvider`, `ContextPropagationOperator`, `EventListener`, `TimingMode` | [`spec/environment.md`](spec/environment.md) |
 | **§10. Cross-Runtime Interop SPI** | `StrandsInterop` (`ScopeHandle`, `ExecutionTreeHandle`, `Attachment`, `AttachmentFactory`) | [`spec/interop-spi.md`](spec/interop-spi.md) |
 
@@ -320,7 +320,7 @@ to Virtual-Thread-spawning operations such as `Strands.concurrent` or
 
 | Functional Interface | Signature | Purpose |
 | :--- | :--- | :--- |
-| `Task<T extends @Nullable Object, X extends Throwable>` | `T run() throws X` | General throwing supplier (`Callable` with exact thrown type `X`) for `concurrent`, `scope`, `async`, and `Result.runCatching`. |
+| `Task<T extends @Nullable Object, X extends Throwable>` | `T run() throws X` | General throwing supplier (`Callable` with exact thrown type `X`) for `concurrent`, `scope`, `async`, `Result.runCatching`, and `StrandsRule.run`. |
 | `VoidTask<X extends Throwable>` | `void run() throws X` | Side-effecting computation for `Strands.launch` and `StrandsRule.runVoid`. |
 | `Transform<I extends @Nullable Object, O extends @Nullable Object, X extends Throwable>` | `O apply(I input) throws X` | General throwing function for `StrandGatherers` and `Result` combinators. |
 | `EmitterTask<T extends @Nullable Object, X extends Throwable>` | `void run(Emitter<T> emitter) throws X, InterruptedException` | Backpressured element producer for `StrandStreams.fromEmitter`. |
@@ -754,6 +754,191 @@ public final class GathererConfig {
   while direct downstream exceptions, synchronous spawn failures, and off-Scope
   or concurrent/re-entrant `IllegalStateException` propagate unwrapped — all
   after non-blocking `cancel()` of remaining element Strands.
+
+---
+
+## 8. JUnit 4 Testing Harness API: `StrandsRule` & `@InStrand` (`[TEST-RULE-*]`)
+
+`com.google.async.strands.testing.StrandsRule` implements JUnit 4
+`org.junit.rules.TestRule`, following the **Two-Road Recipe vs. Instantiation**
+convention (§1.2) so teams can share an immutable `StrandsRuleConfig` across
+suites while each `@Rule` field receives a fresh, isolated per-test instance:
+
+### 8.1 Two-Road `StrandsRule` Construction (`[TEST-RULE-2]`)
+
+```java
+public final class StrandsRule implements TestRule {
+  public static StrandsRule create();
+  @CheckReturnValue public static StrandsRuleConfig configureRule();
+}
+
+@CheckReturnValue
+@ThreadSafe
+public final class StrandsRuleConfig {
+  public StrandsRuleConfig environment(Environment environment);
+  public StrandsRuleConfig environment(
+      Supplier<? extends Environment> environmentSupplier);
+  public StrandsRuleConfig runTimeout(Duration timeout); // default: 10s
+  public StrandsRuleConfig teardownGracePeriod(Duration gracePeriod); // default: 2s
+  public StrandsRule create();
+}
+```
+
+* **`StrandsRuleConfig` Knobs** (immutable, `@CheckReturnValue`, each returning
+  a new instance):
+  * `environment(Environment)` / `environment(Supplier<? extends Environment>)`
+    — explicit base Environment (eager instance or lazy per-Execution-Tree
+    supplier, e.g., for outer Guice `@Rule` / `RuleChain` test fixtures;
+    last-write-wins on the immutable recipe; rejects `null` eagerly at config
+    time and rejects `null` supplier return at launch time with
+    `NullPointerException`; skipped when a per-call explicit `Environment` is
+    supplied; never resolves `[ENV-DEFAULT-2]` when set).
+  * `runTimeout(Duration)` — per-launch Test Safety Timeout covering each
+    `@InStrand` test or `run` / `runVoid` / `assertRunFails` block (`> 0`,
+    rejecting `null`, zero, or negative; default **`10 seconds`**;
+    automatically extended to **`30 minutes`** under interactive JDWP debugging
+    (`-agentlib:jdwp` or `-Xrunjdwp`) or an extended-timeout test environment
+    such as Bazel `TEST_TIMEOUT=9999` **only when using the default timeout**,
+    never overriding an explicit `runTimeout(...)` or
+    `teardownGracePeriod(...)`).
+  * `teardownGracePeriod(Duration)` — bounded grace period (`>= 0`, rejecting
+    `null` or negative; `Duration.ZERO` valid; default **`2 seconds`**) passed
+    to `StrandsFuture.cancelAndAwaitTermination(Duration)` on Test Safety
+    Timeout.
+  * `create()` — constructs a fresh, isolated `StrandsRule` instance.
+
+### 8.2 Declarative `@StrandsRule.InStrand` & Inline `StrandsAsserts` (`[TEST-RULE-1]`, `[TEST-RULE-3]` #3)
+
+`@StrandsRule.InStrand` opts a test class or individual `@Test` method into
+executing declaratively inside a Strands Execution Tree, paired with
+`StrandsAsserts.assertStrandFails` for inline unwrapped failure assertions:
+
+```java
+// Nested on StrandsRule:
+@Retention(RetentionPolicy.RUNTIME)
+@Target({ElementType.METHOD, ElementType.TYPE})
+public @interface InStrand {
+  boolean value() default true; // method overrides class; @InStrand(false) opts out
+}
+
+// com.google.async.strands.testing.StrandsAsserts (static-importable alongside Assert.assertThrows):
+public final class StrandsAsserts {
+  @CanIgnoreReturnValue
+  public static <E extends Throwable> E assertStrandFails(
+      Class<E> expectedType, org.junit.function.ThrowingRunnable action);
+}
+```
+
+* **What `@InStrand` Does (`[TEST-RULE-1]`, `[TEST-RULE-2]` #2)**: On a test
+  suite with a `@Rule StrandsRule`, runs the `@Test` lifecycle (setup, test
+  body, and teardown) inside a fresh Execution Tree's *Open* Main Top-Level
+  Scope using `StrandsRule`'s configured Environment, `runTimeout`, and
+  escalation collector (throwing `IllegalStateException` if entered while
+  already inside any current Scope or while another launch is active on the same
+  `StrandsRule` instance). Any uncaught failure unwraps and propagates verbatim
+  to JUnit (including checked exceptions), subject to §8.4 failure precedence.
+* **Placement, Inheritance & JUnit 4 Constraints (`[TEST-RULE-1]`)**: Valid on
+  the test class (`@Target(TYPE)`) to opt all tests in the suite in, or on
+  individual `@Test` methods (`@Target(METHOD)`). Method-level annotations
+  override class-level annotations — annotate a method with `@InStrand(false)`
+  to opt it out so it runs unscoped on the JUnit runner thread alongside scoped
+  tests (e.g., to test out-of-Strands-Scope rejections or imperative
+  `StrandsRule.run` calls). Unannotated tests default to unscoped execution.
+  `@InStrand` is **not** `@Inherited` (subclasses must declare `@InStrand`
+  explicitly).
+  `StrandsRule` is strictly a per-test `@Rule`: `apply(...)` synchronously
+  throws `IllegalStateException` if installed as a `@ClassRule` (suite
+  description) or if `@InStrand` is combined with JUnit 4's `@Test(timeout =
+  ...)` (whose `FailOnTimeout` runs on a separate platform thread inside the
+  rule; use `StrandsRuleConfig.runTimeout(...)` instead). Likewise, JUnit 4's
+  `@Test(expected = ...)` runs inside the Main Top-Level Scope before Scope
+  close and without unwrapping `FailedTaskException`; prefer
+  `StrandsAsserts.assertStrandFails` or `StrandsRule.assertRunFails`.
+* **Pairing With `StrandsAsserts.assertStrandFails` (`[TEST-RULE-3]` #3)**:
+  * Callable **inside any current Strands Scope (*Open* or *Shutting Down*) or
+    outside any Strands Scope** without launching a new Execution Tree (using
+    `org.junit.function.ThrowingRunnable`, matching `Assert.assertThrows`, so
+    both void lambdas and `@CheckReturnValue` expressions/method refs like
+    `strand::await` compile cleanly without `[CheckReturnValue]` errors).
+  * Unwraps a single outer `FailedTaskException` (`[CORE-FAIL-1]` #1) when it
+    has a non-null cause and `expectedType != FailedTaskException.class`
+    (preserving any wrapper-carried suppressed exceptions per `[CORE-FAIL-1]`
+    #2), insulating `@InStrand` unit tests from sync ↔ `Strands.async`
+    refactors; throws `AssertionError` on normal return or non-matching failure
+    type (attaching the evaluated non-matching failure as cause). Use standard
+    `org.junit.Assert.assertThrows` when strict exact-type / wrapper
+    verification is required.
+  * Never matches a `StrandsRule` Test Harness Failure (`[TEST-RULE-4]`)
+    regardless of `expectedType` (`AssertionError.class`,
+    `FailedTaskException.class`, or `Throwable.class`): rethrows direct Test
+    Harness Failures unchanged, and unwraps a single outer `FailedTaskException`
+    carrying a Test Harness Failure (transferring wrapper-carried suppressed
+    exceptions per `[CORE-FAIL-1]` #2) before rethrowing the unwrapped Test
+    Harness Failure directly.
+
+### 8.3 Out-of-Strands-Scope Imperative Run Surface (`StrandsRule`, `[TEST-RULE-2..3]`)
+
+For unscoped `@Test` methods (including `@InStrand(false)` opt-outs),
+`StrandsRule` exposes three out-of-Strands-Scope imperative methods designed to
+avoid Java lambda ambiguity between `Task<T, ?>` and `VoidTask<?>` while
+eliminating `throws Exception` boilerplate on `@Test` methods. Each also accepts
+an optional
+leading non-null `Environment` overload (passing `null` throws
+`NullPointerException` per `[TEST-RULE-2]`), and all throw
+`IllegalStateException` synchronously if invoked while `Strands.inScope() ==
+true` or while another launch is active on the same `StrandsRule` instance:
+
+| Method on `StrandsRule` | Signature | Contract |
+| :--- | :--- | :--- |
+| **Direct Value Run** | `@CanIgnoreReturnValue <T extends @Nullable Object> T run([Environment,] Task<T, ?>)` | Runs in a fresh Execution Tree's Main Top-Level Scope and returns `T` (preserving `null`); unwraps `ExecutionException` / `FailedTaskException` and rethrows the exact failure instance verbatim — including checked exceptions — so `@Test` methods do not require `throws Exception`. |
+| **Direct Void Run** | `void runVoid([Environment,] VoidTask<?>)` | Void counterpart of `run(...)` (same zero-wrapper verbatim rethrow). |
+| **Out-of-Strands-Scope Assert Fails** | `@CanIgnoreReturnValue <E extends Throwable> E assertRunFails([Environment,] Class<E>, ThrowingRunnable)` | Single-lambda out-of-Strands-Scope failure assertion accepting void lambdas and `@CheckReturnValue` expressions via `ThrowingRunnable` (directing in-Scope callers to `StrandsAsserts.assertStrandFails`, §8.2). Enforces `[TEST-RULE-3]` #2 and `[TEST-RULE-4]` precedence, returning the exact matched failure instance `E` or throwing `AssertionError` on normal return or non-matching failure type (attaching the actual failure as cause). |
+
+### 8.4 Escalation Capture, Failure Precedence & Safety Timeouts (`[TEST-RULE-2]` #3, `[TEST-RULE-4]`)
+
+`StrandsRule` overlays a fresh per-launch Escalation Collector onto the resolved
+base `Environment` and binds `[TEST-RULE-2]` #3 and `[TEST-RULE-4]` to JUnit 4
+`AssertionError` failures:
+
+```java
+// On StrandsRule (thread-safe; callable before or during execution):
+public void expectUnhandledException(Environment.UnhandledSource source);
+public void expectUnhandledException(
+    Environment.UnhandledSource source, Class<? extends Throwable> type);
+public void expectUnhandledException(
+    Environment.UnhandledSource source, Predicate<? super Throwable> matcher);
+
+public void allowUnhandledExceptions(Environment.UnhandledSource source);
+public void allowUnhandledExceptions(
+    Environment.UnhandledSource source, Class<? extends Throwable> type);
+public void allowUnhandledExceptions(
+    Environment.UnhandledSource source, Predicate<? super Throwable> matcher);
+```
+
+* **Scoping, Matching & Failure Precedence (`[TEST-RULE-4]`)**: All six methods
+  are thread-safe, reject `null` with `NullPointerException`, and follow
+  `[TEST-RULE-4]`'s atomic pending-rule claim (on both `@InStrand` and
+  imperative launches), exhaustive non-consuming set matching, and five-level
+  failure precedence — surfacing Test Harness Failures as `AssertionError` with
+  secondary failures attached via `addSuppressed`. Post-cutoff declarations from
+  inside any Scope bound to an already-cut-off Escalation Collector of this
+  `StrandsRule` are ignored, while any other declaration arriving during
+  post-cutoff evaluation (from a matcher predicate or a concurrent external
+  thread) throws `IllegalStateException`. Late post-cutoff escalations forward
+  permanently to the launch's captured pre-overlay base
+  `Environment.unhandledExceptionHandler()`.
+* **Safety Timeout & Runner Interruption (`[TEST-RULE-2]` #3)**:
+  * On `runTimeout` expiry, invokes
+    `StrandsFuture.cancelAndAwaitTermination(teardownGracePeriod)` on the **Main
+    Top-Level Scope**'s `StrandsFuture` (aborting the grace wait if interrupted
+    during teardown), restores `Thread.currentThread().interrupt()` upon exit if
+    interrupted during teardown, and fails with `AssertionError` reporting
+    whether teardown completed within the grace period.
+  * On test-runner interruption (including pre-interrupted entry before launch),
+    invokes non-blocking `StrandsFuture.cancel(true)` on the **Main Top-Level
+    Scope**'s `StrandsFuture` (if launched), restores
+    `Thread.currentThread().interrupt()` upon exit (after post-cutoff evaluation
+    completes), and fails with `AssertionError`.
 
 ---
 
