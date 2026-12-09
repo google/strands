@@ -850,24 +850,6 @@ public final class ResultTest {
     assertThat(unwrapViaSwitch(Result.ofValue("ok"))).isTrue();
   }
 
-  @Test
-  // Exercises the temporary deprecated Result.orElse compatibility bridge until caller migration
-  // completes.
-  @SuppressWarnings("deprecation")
-  public void deprecatedOrElse_delegatesToRecoverPredicate() {
-    Result<String> ok = Result.ofValue("val");
-    assertThrows(NullPointerException.class, () -> ok.orElse(null, "fallback"));
-    assertThat(ok.orElse(ResultTest::unreachedPredicate, "fallback")).isSameInstanceAs(ok);
-
-    IOException io = new IOException("boom");
-    Result<String> failed = Result.ofFailure(io);
-    assertThrows(NullPointerException.class, () -> failed.orElse(null, "fallback"));
-    assertThat(failed.orElse(Predicate.isEqual(io), "fallback"))
-        .isEqualTo(Result.ofValue("fallback"));
-    assertThat(failed.orElse(Predicate.isEqual(io), null)).isEqualTo(Result.ofValue(null));
-    assertThat(failed.orElse(_ -> false, "fallback")).isSameInstanceAs(failed);
-  }
-
   private static <R> R unreached(Object unused) {
     throw new AssertionError("should not run");
   }

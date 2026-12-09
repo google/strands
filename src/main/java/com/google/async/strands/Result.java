@@ -300,18 +300,6 @@ public sealed interface Result<T extends @Nullable Object> permits Result.Ok, Re
   }
 
   /**
-   * Temporary compatibility bridge for existing callers migrating to {@link #recover(Predicate,
-   * Transform)}.
-   *
-   * @deprecated Use {@link #recover(Predicate, Transform)} instead.
-   */
-  @Deprecated
-  default <R extends T> Result<T> orElse(
-      Predicate<? super Throwable> failurePredicate, R defaultValue) {
-    return recover(failurePredicate, _ -> defaultValue);
-  }
-
-  /**
    * Recovers any failure by incorporating the {@link Result} returned by {@code recovery}; returns
    * {@code this} unchanged if successful.
    */
