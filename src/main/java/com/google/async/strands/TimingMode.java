@@ -28,13 +28,17 @@ public enum TimingMode {
   OFF,
 
   /**
-   * Samples duration timing at the root scope level for approximately 1 in 128 root scopes. When a
-   * scope is sampled, all strands and sub-scopes within that tree are timed; unsampled scopes pass
-   * {@link EventListener#UNTIMED_NANOS} (-1L).
+   * Samples duration timing at the execution tree level for approximately 1 in 128 execution trees.
+   * When an execution tree is sampled, all timed explicit scope and active strand phases within
+   * that tree are measured (see {@link EventListener} for untimed zero-queue and skipped-entry
+   * cases); unsampled trees pass {@link EventListener#UNTIMED_NANOS} (-1L).
    */
   SAMPLE,
 
-  /** Measures duration timing with {@link System#nanoTime()} for 100% of strands. */
+  /**
+   * Measures duration timing with {@link System#nanoTime()} for all timed explicit scope and active
+   * strand phases (see {@link EventListener} for untimed zero-queue and skipped-entry cases).
+   */
   FULL;
 
   /**
@@ -61,10 +65,11 @@ public enum TimingMode {
    *
    * <p>When used as a bitmask with a uniformly distributed hash code, (i.e. from {@link
    * System#identityHashCode(Object)}), this keeps the least significant 7 bits which has 128
-   * possible values. Consequently, there is a approximately 1 in 128 chance that the masked value
+   * possible values. Consequently, there is an approximately 1 in 128 chance that the masked value
    * will be zero.
    *
-   * <p>This is used for a very fast method of selecting a probabilistic subset of scopes to time.
+   * <p>This is used for a very fast method of selecting a probabilistic subset of execution trees
+   * to time.
    */
   private static final int SAMPLE_MASK = 0b0111_1111;
 }
