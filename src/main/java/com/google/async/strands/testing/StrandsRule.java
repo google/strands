@@ -214,7 +214,7 @@ public final class StrandsRule implements TestRule {
    * @throws AssertionError if the task completes successfully or fails with a different exception
    */
   @CanIgnoreReturnValue
-  public <T extends Throwable, R> T assertFails(
+  public <T extends Throwable, R extends @Nullable Object> T assertFails(
       Class<T> exceptionClass, Task<R, ? extends Throwable> task) {
     return assertFails(environment, exceptionClass, task);
   }
@@ -232,7 +232,7 @@ public final class StrandsRule implements TestRule {
    * @throws AssertionError if the task completes successfully or fails with a different exception
    */
   @CanIgnoreReturnValue
-  public <T extends Throwable, R> T assertFails(
+  public <T extends Throwable, R extends @Nullable Object> T assertFails(
       @Nullable Environment env, Class<T> exceptionClass, Task<R, ? extends Throwable> task) {
     return assertFailsWithTimeout(exceptionClass, env, task, determineDefaultTimeout());
   }
@@ -244,7 +244,8 @@ public final class StrandsRule implements TestRule {
       ListenableFuture<T> resultFuture = Strands.concurrent(env, task);
       return resultFuture.get(timeout.toMillis(), MILLISECONDS);
     } catch (TimeoutException e) {
-      throw new AssertionError("Future did not complete within " + timeout.toMillis() + "ms", e);
+      throw new StrandsHarnessAssertionError(
+          "Future did not complete within " + timeout.toMillis() + "ms", e);
     } catch (ExecutionException e) {
       // Strands.concurrent reports all unhandled task exceptions (including CancellationException)
       // via setException(cause), so they all arrive here as the cause of ExecutionException and
@@ -258,7 +259,7 @@ public final class StrandsRule implements TestRule {
           e.getCause());
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt();
-      throw new AssertionError("Thread was interrupted before Strand completed", e);
+      throw new StrandsHarnessAssertionError("Thread was interrupted before Strand completed", e);
     }
   }
 
@@ -268,7 +269,7 @@ public final class StrandsRule implements TestRule {
     throw (T) t;
   }
 
-  private static <T extends Throwable, R> T assertFailsWithTimeout(
+  private static <T extends Throwable, R extends @Nullable Object> T assertFailsWithTimeout(
       Class<T> exceptionClass,
       @Nullable Environment env,
       Task<R, ? extends Throwable> task,
@@ -281,7 +282,8 @@ public final class StrandsRule implements TestRule {
               "Expected Strand to throw %s, actually succeeded with value %s",
               exceptionClass, Futures.getDone(resultFuture)));
     } catch (TimeoutException e) {
-      throw new AssertionError("Future did not complete within " + timeout.toMillis() + "ms", e);
+      throw new StrandsHarnessAssertionError(
+          "Future did not complete within " + timeout.toMillis() + "ms", e);
     } catch (ExecutionException e) {
       // Strands.concurrent reports all unhandled task exceptions (including CancellationException)
       // via setException(cause), so they all arrive here as the cause of ExecutionException.
@@ -295,7 +297,7 @@ public final class StrandsRule implements TestRule {
           cause);
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt();
-      throw new AssertionError("Thread was interrupted before promise completed", e);
+      throw new StrandsHarnessAssertionError("Thread was interrupted before promise completed", e);
     }
   }
 
