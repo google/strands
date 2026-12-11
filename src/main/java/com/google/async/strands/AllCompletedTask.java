@@ -34,6 +34,9 @@ final class AllCompletedTask<T extends @Nullable Object>
     implements AsyncStrand.CancellableTask<Stream<Result<T>>, InterruptedException> {
 
   private final Strand<T>[] elements;
+  private volatile @Nullable AsyncStrand<?> owner;
+  private volatile boolean finished;
+  private volatile boolean cancelled;
 
   AllCompletedTask(Strand<T>... elements) {
     checkArgument(elements.length > 0, "At least one element must be provided");
@@ -45,34 +48,86 @@ final class AllCompletedTask<T extends @Nullable Object>
     CountDownLatch done = new CountDownLatch(elements.length);
     @SuppressWarnings("unchecked") // Array of generic type.
     Result<T>[] results = (Result<T>[]) new Result<?>[elements.length];
+    AbstractStrand.@Nullable ListenerRegistration[] registrations =
+        new AbstractStrand.@Nullable ListenerRegistration[elements.length];
 
-    for (int i = 0; i < elements.length; i++) {
-      int index = i;
-      AbstractStrand<T> strand = (AbstractStrand<T>) elements[i];
-      ThreadSafeRunnable onComplete =
-          () -> {
-            results[index] = requireNonNull(strand.result());
-            done.countDown();
-          };
-      if (!strand.pushCallback(onComplete)) {
-        onComplete.run();
-      }
-    }
-    // Wait for all candidates to complete.
     try {
+      for (int i = 0; i < elements.length; i++) {
+        int index = i;
+        AbstractStrand<T> strand = (AbstractStrand<T>) elements[i];
+        ThreadSafeRunnable onComplete =
+            () -> {
+              if (finished) {
+                return;
+              }
+              results[index] = requireNonNull(strand.terminalResult());
+              done.countDown();
+            };
+        AbstractStrand.ListenerRegistration reg = strand.registerListener(onComplete);
+        if (reg == null) {
+          onComplete.run();
+        } else {
+          registrations[index] = reg;
+        }
+      }
+      // Wait for all candidates to complete.
       done.await();
+      if (!((AbstractStrand<T>) elements[0]).scope().isOpen()) {
+        AsyncStrand<?> ownerStrand = this.owner;
+        if (ownerStrand != null) {
+          var _ = ownerStrand.initiateScopeShutdown();
+        }
+        throw new InterruptedException();
+      }
+      if (cancelled) {
+        throw new InterruptedException();
+      }
     } catch (InterruptedException e) {
-      // The current thread - not the element threads - was interrupted while waiting. Cancel the
-      // elements since they're no longer needed then propagate.
+      // The current thread - not the element threads - was interrupted while waiting. Detach
+      // listeners in finally so cancelled/shutdown elements stay undelivered for Scope Part 2
+      // Disposition; AsyncStrand invokes cancel(stopState) with the exact early-termination cause.
       Thread.currentThread().interrupt(); // Restore the interrupted status
-      cancel();
       throw e;
+    } finally {
+      finished = true;
+      closeRegistrations(registrations);
+    }
+    for (Strand<T> element : elements) {
+      ((AbstractStrand<T>) element).markOutcomeDelivered();
     }
     return stream(results);
   }
 
+  private static void closeRegistrations(
+      AbstractStrand.@Nullable ListenerRegistration[] registrations) {
+    for (int i = 0; i < registrations.length; i++) {
+      AbstractStrand.ListenerRegistration reg = registrations[i];
+      if (reg != null) {
+        reg.close();
+        registrations[i] = null;
+      }
+    }
+  }
+
+  @Override
+  public void bindOwner(AsyncStrand<?> owner) {
+    this.owner = owner;
+  }
+
   @Override
   public void cancel() {
+    cancel(Strand.State.CANCELLED);
+  }
+
+  @Override
+  public void cancel(Strand.State stopState) {
+    cancelled = true;
+    finished = true;
+    if (stopState == Strand.State.SCOPE_SHUTDOWN) {
+      // Owning Scope Shutdown interrupts same-Scope candidates directly into SCOPE_SHUTDOWN and
+      // preserves pre-shutdown FAILED outcomes for Scope Part 2 Disposition ([COMP-RULES-1.2]).
+      return;
+    }
     for (Strand<T> element : elements) {
       element.cancel();
     }
