@@ -20,7 +20,10 @@ package(default_testonly = True)
 junit4_test_suites(
     name = "gen_tests",
     srcs = glob(
-        ["*.java"],
+        [
+            "*.java",
+            "testing/*.java",
+        ],
         exclude = [
             "ReflectionVirtualThreadTest.java",
             "UnsafeConcurrentExecutionTest.java",
@@ -66,5 +69,6 @@ java_test(
         "@maven//:com_google_guava_guava",
         "@maven//:com_google_truth_truth",
         "@maven//:junit_junit",
+        "@maven//:org_jspecify_jspecify",
     ],
 )

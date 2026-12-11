@@ -157,8 +157,9 @@ public final class Strands {
       Task<T, X> task) throws X;
 }
 
-public interface StrandsFuture<T extends @Nullable Object>
+public sealed interface StrandsFuture<T extends @Nullable Object>
     extends ListenableFuture<T> {
+  static <T extends @Nullable Object> StrandsFuture<T> immediateCancelled();
   void awaitTermination() throws InterruptedException;
   boolean awaitTermination(Duration timeout) throws InterruptedException;
   void cancelAndAwaitTermination() throws InterruptedException;
@@ -191,7 +192,8 @@ public interface StrandsFuture<T extends @Nullable Object>
     `isCancelled() == false`, `get()` throws
     `ExecutionException(CancellationException)`). `isCancelled() == true` holds
     **only** when `cancel(...)` or `cancelAndAwaitTermination(...)` was called
-    directly on the `StrandsFuture<T>`.
+    directly on the `StrandsFuture<T>`, or for a handle returned by
+    `StrandsFuture.immediateCancelled()`.
 * **Non-Joining `cancel(boolean)` vs. `awaitTermination` /
   `cancelAndAwaitTermination` / `addTerminationListener`**:
   * `cancel(boolean)` exists for standard non-blocking `Future` callers: it
