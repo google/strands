@@ -16,37 +16,79 @@
 
 package com.google.async.strands;
 
+import static java.util.Objects.requireNonNull;
+
 import com.google.errorprone.annotations.ThreadSafe;
+import java.util.function.Supplier;
 import org.jspecify.annotations.Nullable;
 
-/**
- * A closure of configuration provided by an {@link Environment} provided to {@link Scope} instances
- * to control the behavior of the Strands framework.
- */
+/** A closure of configuration snapshotted from an {@link Environment} for an execution tree. */
 @ThreadSafe
 final record ExecutionContext(
+    Environment environment,
     VirtualThreadFactory taskThreadFactory,
     EventListener eventListener,
     TimingMode timingMode,
-    @Nullable ContextPropagationOperator contextPropagationOperator) {
+    @Nullable ContextPropagationOperator contextPropagationOperator,
+    Environment.UnhandledExceptionHandler unhandledExceptionHandler) {
 
   /**
    * Returns a new {@link ExecutionContext} with the given {@link VirtualThreadFactory} for tasks
-   * and the given {@link Environment} for other configuration.
+   * and configuration snapshotted once from {@code environment}.
    */
   static ExecutionContext create(VirtualThreadFactory taskThreadFactory, Environment environment) {
+    requireNonNull(taskThreadFactory, "taskThreadFactory");
+    requireNonNull(environment, "environment");
+    if (requireNonNull(environment.backingExecutor(), "environment.backingExecutor()")
+        .isPresent()) {
+      throw new UnsupportedOperationException("Custom backing executors are not yet supported.");
+    }
+    ContextPropagationOperator contextPropagationOperator =
+        requireNonNull(
+                environment.contextPropagationOperator(),
+                "environment.contextPropagationOperator()")
+            .orElse(null);
+    EventListener eventListener = snapshotPassive(environment::eventListener, EventListener.EMPTY);
+    TimingMode timingMode =
+        eventListener == EventListener.EMPTY
+            ? TimingMode.OFF
+            : snapshotPassive(environment::timingMode, TimingMode.OFF)
+                .effectiveFor(taskThreadFactory);
+    Environment.UnhandledExceptionHandler unhandledExceptionHandler =
+        snapshotPassive(
+            environment::unhandledExceptionHandler, Environment.UnhandledExceptionHandler.DEFAULT);
     return new ExecutionContext(
+        environment,
         taskThreadFactory,
-        environment.eventListener(),
-        environment.timingMode().effectiveFor(taskThreadFactory),
-        environment.contextPropagationOperator().orElse(null));
+        eventListener,
+        timingMode,
+        contextPropagationOperator,
+        unhandledExceptionHandler);
+  }
+
+  private static <T> T snapshotPassive(Supplier<@Nullable T> accessor, T fallback) {
+    boolean wasInterrupted = Thread.currentThread().isInterrupted();
+    try {
+      T value = accessor.get();
+      return value != null ? value : fallback;
+    } catch (Throwable t) {
+      if (t instanceof InterruptedException) {
+        wasInterrupted = true;
+      }
+      return fallback;
+    } finally {
+      if (wasInterrupted) {
+        Thread.currentThread().interrupt();
+      }
+    }
   }
 
   /**
-   * Returns a new {@link ExecutionContext} with the given {@link VirtualThreadFactory} for tasks.
+   * Returns a new {@link ExecutionContext} for a separate execution tree inheriting this context's
+   * {@link Environment}, re-snapshotting hooks and independently evaluating {@link
+   * TimingMode#SAMPLE} for {@code taskThreadFactory}.
    */
   ExecutionContext withTaskThreadFactory(VirtualThreadFactory taskThreadFactory) {
-    return new ExecutionContext(
-        taskThreadFactory, this.eventListener, this.timingMode, this.contextPropagationOperator);
+    return create(taskThreadFactory, this.environment);
   }
 }
