@@ -16,43 +16,88 @@
 
 package com.google.async.strands;
 
+import static java.util.Objects.requireNonNull;
+
 import com.google.errorprone.annotations.ThreadSafe;
 import java.util.function.UnaryOperator;
 
 /**
- * An operator that wraps a {@link Runnable} to run it with some additional context.
+ * An operator that wraps a {@link Runnable} to run it with propagated logical context.
  *
- * <p>When a new thread is being allocated, {@link ContextPropagationOperator#apply(Runnable)} will
- * be called on the current thread and the returned {@link Runnable} will be executed on a new
- * virtual thread. Therefore, it's expected that any capture work happens in {@code apply}. This can
- * be used to propagate {@link java.lang.ThreadLocal} values or custom {@link java.lang.ScopedValue}
- * bindings to these new threads (standard Java 21+ / 25 does not automatically inherit arbitrary
- * {@code ScopedValue} bindings across non-StructuredTaskScope thread boundaries).
+ * <p>When a new managed-execution virtual thread is started, {@link #apply(Runnable)} is called on
+ * the initiating thread to capture the active logical context and return a non-null wrapper that
+ * installs it around the target {@link Runnable} and unconditionally restores the previous context
+ * before returning.
  *
- * <p>Strands <i>may</i> automatically propagate {@code ScopedValue} bindings in the future if a
- * suitable mechanism can be found. If this happens, manually propagating them via this interface
- * should still work correctly, though it may be redundant.
+ * <p>All methods on {@link ContextPropagationOperator} and the wrappers they produce execute as
+ * active runtime hooks: they must be non-blocking, must not re-enter Strands, and must never return
+ * {@code null}.
+ *
+ * <p><strong>Composition warning:</strong> Because this interface is a {@link FunctionalInterface},
+ * decorating an existing operator via a lambda (for example, {@code r -> op.apply(other.apply(r))})
+ * silently drops any overridden {@link #captureCurrent()} and {@link #discard(Runnable)} behavior,
+ * which can break deferred replay or leak capture-time resources for one-shot, reference-counted,
+ * or non-reentrant/non-thread-safe operators. When wrapping any operator that overrides {@link
+ * #captureCurrent()} or {@link #discard(Runnable)}, implement this interface explicitly and
+ * coordinate capture and discard across each wrapped layer.
  */
 @ThreadSafe
 @FunctionalInterface
 public interface ContextPropagationOperator extends UnaryOperator<Runnable> {
   /**
-   * Returns a context operator that always returns its input argument (i.e. it does not propagate
-   * any context).
+   * Returns a context operator that validates its input is non-null and returns it unchanged
+   * without propagating any context.
    */
   static ContextPropagationOperator identity() {
-    return r -> r;
+    return ContextPropagationOperators.Identity.INSTANCE;
   }
 
   /**
-   * Returns a {@link Runnable} that wraps the given {@link Runnable} to run it with some additional
-   * context.
+   * Captures the active logical context on the calling thread (or reuses the context captured by a
+   * snapshot returned from {@link #captureCurrent()}) and returns a non-null {@link Runnable} that
+   * installs that context around {@code runnable} and restores the previous context unconditionally
+   * before returning.
    *
-   * <p>When a new thread is being allocated, this method will be called on the current thread and
-   * the returned {@link Runnable} will be executed on a new virtual thread. Therefore, it's
-   * expected that any capture work happens in {@code apply}. This can be used to propagate {@link
-   * java.lang.ThreadLocal} values to these new threads.
+   * <p>If the returned wrapper throws before entering {@code runnable.run()}, it must release any
+   * partially installed state before throwing because neither context restore nor {@link
+   * #discard(Runnable)} will be called.
    */
   @Override
   Runnable apply(Runnable runnable);
+
+  /**
+   * Captures the context active on the calling thread (or, on a snapshot returned from {@link
+   * #captureCurrent()}, reuses that captured context) and returns a reusable, non-null {@link
+   * ContextPropagationOperator} snapshot that installs that captured context onto every {@link
+   * Runnable} passed to {@link #apply(Runnable)}, regardless of which thread invokes {@link
+   * #apply(Runnable)}.
+   *
+   * <p>The default implementation invokes {@link #apply(Runnable)} once on the calling thread
+   * (throwing {@link NullPointerException} if {@link #apply(Runnable)} returns {@code null}) and
+   * reuses that wrapped {@link Runnable} across zero or more (potentially concurrent or
+   * suspension-interleaved) deferred executions; its returned snapshot rejects a {@code null}
+   * {@code runnable} with {@link NullPointerException}. Implementations whose {@link
+   * #apply(Runnable)} returns a one-shot, reference-counted, or non-reentrant/non-thread-safe
+   * {@link Runnable} must override this method to snapshot the current context once and construct a
+   * fresh wrapper on each {@link #apply(Runnable)} call that does not require {@link
+   * #discard(Runnable)}.
+   */
+  default ContextPropagationOperator captureCurrent() {
+    return ContextPropagationOperators.capture(this);
+  }
+
+  /**
+   * Releases any capture-time resources associated with a {@link Runnable} previously returned by a
+   * direct {@link #apply(Runnable)} call that will never be executed (for example, due to
+   * pre-cancellation before execution starts, post-capture conditional submission refusal, or a
+   * post-capture synchronous launch failure).
+   *
+   * <p>Called at most once on an unexecuted direct {@link #apply(Runnable)} result (mutually
+   * exclusive with entering {@code wrapped.run()}, and never invoked on wrappers produced by {@link
+   * #captureCurrent()}). The default implementation validates {@code wrapped} is non-null and
+   * performs no other work.
+   */
+  default void discard(Runnable wrapped) {
+    requireNonNull(wrapped, "wrapped");
+  }
 }
