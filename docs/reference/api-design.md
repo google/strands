@@ -157,7 +157,7 @@ public final class Strands {
       Task<T, X> task) throws X;
 }
 
-public interface StrandsFuture<T extends @Nullable Object>
+public sealed interface StrandsFuture<T extends @Nullable Object>
     extends ListenableFuture<T> {
   void awaitTermination() throws InterruptedException;
   boolean awaitTermination(Duration timeout) throws InterruptedException;
