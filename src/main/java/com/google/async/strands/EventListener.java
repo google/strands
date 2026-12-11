@@ -20,156 +20,99 @@ import com.google.async.strands.Strand.State;
 import com.google.errorprone.annotations.ThreadSafe;
 
 /**
- * A listener consumes events during the course of Strands execution.
+ * Passive, thread-safe listener receiving symmetric lifecycle count and execution timing events for
+ * explicit scopes and strands.
  *
- * <p>Listeners are <i>passive</i> - they cannot affect execution by throwing exceptions. Any
- * exception thrown will be caught and suppressed.
+ * <p>Listeners are strictly passive and lightweight: exceptions thrown by callbacks are isolated
+ * (never affecting execution or triggering the environment's unhandled exception handler), and
+ * callbacks must not block or re-enter Strands.
  *
- * <p>Listeners are <i>lightweight</i> - they should avoid blocking or doing too much work.
+ * <p>All callback methods provide default no-op implementations for source and binary compatibility
+ * with future callbacks.
  */
 @ThreadSafe
-@SuppressWarnings("GoodTime") // This is a performance-sensitive API, so we use primitives.
+@SuppressWarnings("GoodTime") // Performance-sensitive API using primitive nanosecond durations.
 public interface EventListener {
   /**
-   * Sentinel value representing an unmeasured/untimed duration (e.g. when timing is disabled or
-   * unsampled).
+   * Sentinel value representing an unmeasured/untimed duration (for example, when timing is
+   * disabled or unsampled, for zero-queue active entities, or when active entry was skipped).
    */
-  public static final long UNTIMED_NANOS = -1L;
+  long UNTIMED_NANOS = -1L;
 
   /**
-   * Event that fires when a Stands scope has opened and is running its task.
+   * Fires once when an explicit scope (top-level or lexical child scope) is created.
    *
-   * <p>Any thrown exceptions will be caught and may be logged and will not impact execution.
+   * <p>Note: Pending runtime emitter cutover from {@link #scopeOpen()}.
    */
-  void scopeOpen();
+  default void scopeCreate() {}
 
   /**
-   * Event that fires when a Strands scope has closed when it has returned a result or thrown an
-   * exception.
+   * Fires when an explicit scope enters the {@code Open} state (omitted on short-circuited
+   * top-level scopes).
    *
-   * <p>Any thrown exceptions will be caught and may be logged and will not impact execution.
+   * <p>Note: Runtime emission is migrating from {@link #scopeOpen()} to {@link #scopeCreate()} and
+   * this callback; until that cutover completes, existing runtime emitters invoke {@link
+   * #scopeOpen()}.
    *
-   * @param runtimeNanos the number of nanoseconds between this scope being opened and closed
+   * @param delayNanos queue delay in nanoseconds from {@link #scopeCreate()} to entering {@code
+   *     Open} on top-level scopes when timed, or {@link #UNTIMED_NANOS} for inline child scopes and
+   *     untimed trees
    */
-  void scopeClose(long runtimeNanos);
+  default void scopeOpen(long delayNanos) {}
 
   /**
-   * Event that fires when a Strand is first created, but is has not yet been allocated a virtual
-   * thread or started executing.
+   * Legacy zero-argument scope-open callback.
    *
-   * <p>Any thrown exceptions will be caught and may be logged and will not impact execution.
+   * <p>Planned to be replaced by {@link #scopeCreate()} and {@link #scopeOpen(long)} once runtime
+   * emitters cut over; retained until then so listeners continue receiving scope-open events.
    */
-  void strandCreate();
+  default void scopeOpen() {}
 
   /**
-   * Event that fires when a Strand is ready to start running, but is waiting for its virtual thread
-   * to be mounted to a platform thread.
+   * Fires once when an explicit scope reaches the {@code Terminated} state.
    *
-   * <p>Any thrown exceptions will be caught and may be logged and will not impact execution.
-   *
-   * @param delayNanos the number of nanoseconds between the Strand being created and starting to
-   *     run.
+   * @param runtimeNanos execution duration in nanoseconds from {@link #scopeOpen(long)} to {@code
+   *     Terminated} when {@code scopeOpen} ran and timing is enabled, or {@link #UNTIMED_NANOS}
+   *     otherwise
    */
-  void strandReady(long delayNanos);
+  default void scopeClose(long runtimeNanos) {}
+
+  /** Fires once when any {@link Strand} is created (including immediate-terminal strands). */
+  default void strandCreate() {}
 
   /**
-   * Event that fires when a Strand has started running, i.e. its virtual thread has been mounted to
-   * a platform thread for the first time.
+   * Legacy strand-ready callback.
    *
-   * <p>Any thrown exceptions will be caught and may be logged and will not impact execution.
-   *
-   * @param delayNanos the number of nanoseconds between the Strand becoming ready and starting to
-   *     run
+   * <p>Planned to be folded into {@link #strandStart(long)} once runtime emitters cut over;
+   * retained until then so listeners continue receiving create-to-ready delay.
    */
-  void strandStart(long delayNanos);
+  default void strandReady(long delayNanos) {}
 
   /**
-   * Event that fires when a Strand has completed, i.e. its virtual thread has been terminated and a
-   * result or exception is available.
+   * Fires when an active {@link Strand} enters {@link State#RUNNING} (omitted for
+   * immediate-terminal strands and {@link State#READY} strands stopped before entering {@link
+   * State#RUNNING}).
    *
-   * <p>Any thrown exceptions will be caught and may be logged and will not impact execution.
+   * <p>Note: Until runtime emitters cut over from {@link #strandReady(long)}, {@code delayNanos}
+   * reflects the ready-to-start leg rather than the full {@link #strandCreate()}-to-{@link
+   * State#RUNNING} delay.
    *
-   * @param runtimeNanos the number of nanoseconds between the Strand starting to run and completing
-   * @param state the {@link State} the Strand completed with
+   * @param delayNanos queue delay in nanoseconds from {@link #strandCreate()} to entering {@link
+   *     State#RUNNING} for queued strands (starting in {@link State#READY}) when timed, or {@link
+   *     #UNTIMED_NANOS} for non-queued strands and untimed trees
    */
-  void strandComplete(long runtimeNanos, State state);
-
-  /** An {@link EventListener} that does nothing. */
-  static final EventListener EMPTY =
-      new EventListener() {
-        @Override
-        public void scopeOpen() {}
-
-        @Override
-        public void scopeClose(long runtimeNanos) {}
-
-        @Override
-        public void strandCreate() {}
-
-        @Override
-        public void strandReady(long delayNanos) {}
-
-        @Override
-        public void strandStart(long delayNanos) {}
-
-        @Override
-        public void strandComplete(long runtimeNanos, State state) {}
-      };
+  default void strandStart(long delayNanos) {}
 
   /**
-   * Returns an {@link EventListener} that forwards events it receives to multiple other listeners
-   * (in order).
+   * Fires once when any {@link Strand} reaches a terminal {@link State}.
+   *
+   * @param runtimeNanos execution duration in nanoseconds from {@link #strandStart(long)} to
+   *     terminal completion when {@code strandStart} ran and timing is enabled, or {@link
+   *     #UNTIMED_NANOS} otherwise
+   * @param state the terminal {@link State} of the strand
    */
-  static EventListener multiplex(EventListener... listeners) {
-    if (listeners.length == 0) {
-      return EMPTY;
-    }
-    if (listeners.length == 1) {
-      // Avoid the overhead of this if there is only one listener.
-      return listeners[0];
-    }
-    return new EventListener() {
-      @Override
-      public void scopeOpen() {
-        for (EventListener listener : listeners) {
-          listener.scopeOpen();
-        }
-      }
+  default void strandComplete(long runtimeNanos, State state) {}
 
-      @Override
-      public void scopeClose(long runtimeNanos) {
-        for (EventListener listener : listeners) {
-          listener.scopeClose(runtimeNanos);
-        }
-      }
-
-      @Override
-      public void strandCreate() {
-        for (EventListener listener : listeners) {
-          listener.strandCreate();
-        }
-      }
-
-      @Override
-      public void strandReady(long delayNanos) {
-        for (EventListener listener : listeners) {
-          listener.strandReady(delayNanos);
-        }
-      }
-
-      @Override
-      public void strandStart(long delayNanos) {
-        for (EventListener listener : listeners) {
-          listener.strandStart(delayNanos);
-        }
-      }
-
-      @Override
-      public void strandComplete(long runtimeNanos, State state) {
-        for (EventListener listener : listeners) {
-          listener.strandComplete(runtimeNanos, state);
-        }
-      }
-    };
-  }
+  /** An {@link EventListener} that does nothing and allows the runtime to skip clock reads. */
+  EventListener EMPTY = new EventListener() {};
 }
