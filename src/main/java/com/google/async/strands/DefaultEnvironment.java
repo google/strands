@@ -16,248 +16,453 @@
 
 package com.google.async.strands;
 
-import static com.google.common.base.Strings.isNullOrEmpty;
 import static java.util.Objects.requireNonNull;
 import static java.util.stream.Collectors.joining;
 
 import com.google.async.strands.EnvironmentProvider.Priority;
-import com.google.common.collect.ArrayListMultimap;
 import com.google.common.collect.ImmutableList;
-import com.google.common.collect.ListMultimap;
+import com.google.errorprone.annotations.ThreadSafe;
+import com.google.errorprone.annotations.concurrent.GuardedBy;
+import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.ServiceConfigurationError;
 import java.util.ServiceLoader;
+import java.util.Set;
+import java.util.Spliterator;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Function;
+import java.util.function.Supplier;
 import org.jspecify.annotations.Nullable;
 
 /**
- * Resolves and holds the default runtime {@link Environment} for Strands.
+ * Resolves and caches the process-wide default runtime {@link Environment} for Strands.
  *
- * <p>The default is resolved at most once per JVM, on first use, from the highest-{@linkplain
- * EnvironmentProvider#priority priority} {@link EnvironmentProvider} published to {@link
- * ServiceLoader}, or {@link #FALLBACK} if there are none.
+ * <p>Follows selected-path validation:
  *
- * <p>Anything that leaves that choice ambiguous or unreliable is an error. Silently degrading to
- * the fallback would drop whatever the intended environment supplies - context propagation, in
- * particular, which can carry credentials, deadlines, and tracing - and it would do so in a way
- * that looks like it worked. {@link #PREFERRED_PROVIDER_PROPERTY} can pick a winner out of an
- * ambiguous set, but nothing overrules a classpath that could not be read.
+ * <ol>
+ *   <li>If {@code com.google.async.strands.defaultEnvironmentProvider} is set to {@code "none"},
+ *       returns the built-in minimal {@link Environment} immediately without discovering or
+ *       validating registered providers.
+ *   <li>If set to any other non-blank provider class name, resolves and validates only that named
+ *       provider via a single {@link ServiceLoader} stream, ignoring unrelated broken or colliding
+ *       provider registrations.
+ *   <li>If unset or blank, validates all discovered {@link EnvironmentProvider} registrations,
+ *       selects the highest non-empty {@link Priority} tier ({@code APPLICATION > FRAMEWORK >
+ *       PLATFORM}), and requires a unique claimant strictly within that winning tier (ignoring
+ *       collisions in superseded lower tiers).
+ * </ol>
+ *
+ * <p><b>Named-override isolation note:</b> Delegating named lookup directly to {@link
+ * ServiceLoader#stream()} keeps classpath and JPMS module behavior uniform with two narrow JDK edge
+ * cases to be aware of if diagnosing obscure startup failures:
+ *
+ * <ul>
+ *   <li>If hand-edited syntactic garbage (such as embedded whitespace or non-identifier characters)
+ *       appears anywhere within the <em>same</em> {@code META-INF/services} file, {@link
+ *       ServiceLoader} rejects that entire file (and any provider names parsed earlier in that file
+ *       are not retried from later resources; valid-syntax missing, non-subtype, inaccessible, or
+ *       linkage-broken class names in the same file, as well as unreadable sibling JARs, remain
+ *       isolated).
+ *   <li>If the named provider itself fails validation or class loading during {@link
+ *       ServiceLoader#stream()} scanning (for example, missing class, non-public class, missing
+ *       no-arg constructor, non-subtype, or {@link LinkageError}), {@link ServiceLoader} does not
+ *       expose a structured provider name on {@link ServiceConfigurationError} or {@link
+ *       LinkageError}, so those scan errors are attached as suppressed exceptions on the resulting
+ *       not-found {@link IllegalStateException} (once the named provider matches uniquely, failures
+ *       from its constructor, {@link EnvironmentProvider#priority()}, or {@link
+ *       EnvironmentProvider#get()} surface directly as the cause).
+ * </ul>
  */
 final class DefaultEnvironment {
 
-  /**
-   * System property selecting the {@link EnvironmentProvider} to use, by fully qualified class name
-   * or the special value {@link #FALLBACK_PROVIDER_NAME}. The named provider must still be
-   * published to {@link ServiceLoader}, except when {@link #FALLBACK_PROVIDER_NAME} is used.
-   *
-   * <p>If set, this names the provider to use directly and overrides {@link
-   * EnvironmentProvider#priority priority} selection and collision detection.
-   *
-   * <p>Read once, when the default environment is first resolved. Setting it after that has no
-   * effect.
-   */
   private static final String PREFERRED_PROVIDER_PROPERTY =
       "com.google.async.strands.defaultEnvironmentProvider";
 
-  /** The value of {@link #PREFERRED_PROVIDER_PROPERTY} that selects {@link #FALLBACK}. */
   private static final String FALLBACK_PROVIDER_NAME = "none";
 
-  /**
-   * The environment used when no provider is published.
-   *
-   * <p>Uses only default JDK capabilities and requires no external dependencies. This is not itself
-   * published as a service; it is the result of finding nothing, or of asking for {@link
-   * #FALLBACK_PROVIDER_NAME}.
-   */
+  private static final String PROVIDER_SERVICE_RESOURCE =
+      "META-INF/services/" + EnvironmentProvider.class.getName();
+
+  /** Built-in minimal {@link Environment} with all hooks at built-in defaults. */
   private static final Environment FALLBACK = new Environment() {};
 
-  /**
-   * Orders discovered providers by descending priority.
-   *
-   * <p>Class name is used as a tiebreak purely so that the providers reported in a collision are
-   * listed in a stable order; it is not a way to resolve the collision.
-   */
-  private static final Comparator<EnvironmentProvider> BY_PRECEDENCE =
-      Comparator.comparing(EnvironmentProvider::priority)
-          .reversed()
-          .thenComparing(provider -> provider.getClass().getName());
+  private static final Comparator<EnvironmentProvider> BY_NAME =
+      Comparator.comparing(provider -> provider.getClass().getName());
+
+  private static final Resolver DEFAULT_RESOLVER = new Resolver(DefaultEnvironment::resolveFromJvm);
 
   /**
-   * What a {@link ServiceLoader} sweep turned up.
-   *
-   * <p>A failure is carried alongside the providers that did load rather than thrown here so that
-   * {@link #resolve} remains the single, testable place where the policy lives, and so that the
-   * diagnostic can say which providers survived.
-   *
-   * @param providers every provider that loaded successfully
-   * @param failure why the sweep stopped early, or null if it completed
+   * Thread-safe once-per-process lazy resolver with fail-fast re-entrant detection and retained
+   * resolution failure wrapping.
    */
-  private record Discovery(
+  @ThreadSafe
+  static final class Resolver {
+    @SuppressWarnings("ThreadSafe") // Invoked strictly at most once while holding lock.
+    private final Supplier<Environment> supplier;
+
+    private final ReentrantLock lock = new ReentrantLock();
+
+    @SuppressWarnings("ThreadSafe") // Volatile fast-path publication written under lock before release.
+    private volatile @Nullable Environment cached;
+
+    @GuardedBy("lock")
+    private boolean failed;
+
+    @GuardedBy("lock")
+    @SuppressWarnings("ThreadSafe") // Guarded by lock; Throwable is not @ThreadSafe.
+    private @Nullable Throwable retainedFailure;
+
+    Resolver(Supplier<Environment> supplier) {
+      this.supplier = requireNonNull(supplier);
+    }
+
+    Environment get() {
+      Environment fast = cached;
+      if (fast != null) {
+        return fast;
+      }
+      lock.lock();
+      try {
+        Environment alreadyCached = cached;
+        if (alreadyCached != null) {
+          return alreadyCached;
+        }
+        if (failed) {
+          throw resolutionFailed(retainedOrReentrantFailure());
+        }
+        if (lock.getHoldCount() > 1) {
+          // Record failure before allocating so even OOM/SOE cannot let the outer call publish.
+          failed = true;
+          IllegalStateException reentrant = newReentrantFailure();
+          retainedFailure = reentrant;
+          throw resolutionFailed(reentrant);
+        }
+        Environment resolved;
+        try {
+          resolved = requireNonNull(supplier.get(), "Selected EnvironmentProvider returned null.");
+        } catch (Throwable t) {
+          failed = true;
+          Throwable failure = retainedFailure;
+          if (failure == null) {
+            failure = t;
+            retainedFailure = t;
+          }
+          restoreIfInterrupted(t);
+          throw resolutionFailed(failure);
+        }
+        if (failed) {
+          // A re-entrant call failed during supplier.get() and was swallowed by the provider.
+          throw resolutionFailed(retainedOrReentrantFailure());
+        }
+        cached = resolved;
+        return resolved;
+      } finally {
+        lock.unlock();
+      }
+    }
+
+    @GuardedBy("lock")
+    private Throwable retainedOrReentrantFailure() {
+      if (retainedFailure == null) {
+        retainedFailure = newReentrantFailure();
+      }
+      return retainedFailure;
+    }
+
+    private static IllegalStateException resolutionFailed(Throwable cause) {
+      return new IllegalStateException("Unable to resolve the default Strands Environment.", cause);
+    }
+
+    private static IllegalStateException newReentrantFailure() {
+      return new IllegalStateException(
+          "Re-entrant request for the default Strands Environment during resolution.");
+    }
+  }
+
+  record Discovery(
       ImmutableList<EnvironmentProvider> providers, @Nullable ServiceConfigurationError failure) {}
 
-  /**
-   * Defers resolution until the first call to {@link #get}.
-   *
-   * <p>Class initialization gives the JVM's own locking, so resolution happens exactly once even
-   * under concurrent first use, and every subsequent read is a plain field access.
-   */
-  private static final class Holder {
-    static final @Nullable Environment INSTANCE;
-    static final @Nullable RuntimeException FAILURE;
-
-    static {
-      Environment instance = null;
-      RuntimeException failure = null;
-      try {
-        checkForMisdeclaredEnvironments();
-        Discovery discovery = discover();
-        instance =
-            resolve(
-                discovery.providers(),
-                discovery.failure(),
-                System.getProperty(PREFERRED_PROVIDER_PROPERTY));
-      } catch (RuntimeException e) {
-        failure = e;
-      }
-      INSTANCE = instance;
-      FAILURE = failure;
-    }
-
-    private Holder() {}
-  }
-
-  /**
-   * Returns the default {@link Environment}, resolving it on first use.
-   *
-   * <p>The same failure is reported on every call, since the classpath cannot change to fix it.
-   *
-   * @throws IllegalStateException if the classpath does not unambiguously determine a single
-   *     environment
-   */
+  /** Returns the process-wide default {@link Environment}, resolving lazily at most once. */
   static Environment get() {
-    RuntimeException failure = Holder.FAILURE;
-    if (failure != null) {
-      throw new IllegalStateException(
-          "Unable to resolve the default Strands Environment.", failure);
-    }
-    return requireNonNull(Holder.INSTANCE);
+    return DEFAULT_RESOLVER.get();
+  }
+
+  private static Environment resolveFromJvm() {
+    return resolveFromJvm(
+        System.getProperty(PREFERRED_PROVIDER_PROPERTY),
+        DefaultEnvironment::resolveNamedProvider,
+        DefaultEnvironment::checkForMisdeclaredEnvironments,
+        DefaultEnvironment::discoverAll);
   }
 
   /**
-   * Selects the environment to use from the providers discovered on the classpath.
-   *
-   * @param discovered the providers that loaded successfully
-   * @param discoveryFailure why discovery stopped early, or null if it completed
-   * @param preferred the value of {@link #PREFERRED_PROVIDER_PROPERTY}, or null if unset
-   * @throws IllegalStateException if {@code discoveryFailure} is non-null, if {@code preferred}
-   *     names a provider that is not among {@code discovered}, or if {@code preferred} is unset and
-   *     several providers claim the same priority
+   * Executes selected-path validation dispatch across the three precedence modes: explicit {@code
+   * "none"} fallback, explicit named-provider lookup, and unoverridden priority-tier resolution.
    */
-  static Environment resolve(
-      List<EnvironmentProvider> discovered,
-      @Nullable ServiceConfigurationError discoveryFailure,
-      @Nullable String preferred) {
-    ImmutableList<EnvironmentProvider> candidates =
-        ImmutableList.sortedCopyOf(BY_PRECEDENCE, discovered);
+  static Environment resolveFromJvm(
+      @Nullable String preferred,
+      Function<String, Environment> namedResolver,
+      Runnable misdeclaredChecker,
+      Supplier<Discovery> discoverer) {
+    if (preferred != null && !preferred.isBlank()) {
+      if (preferred.equals(FALLBACK_PROVIDER_NAME)) {
+        return FALLBACK;
+      }
+      return namedResolver.apply(preferred);
+    }
+    misdeclaredChecker.run();
+    Discovery discovery = discoverer.get();
+    return resolveUnoverridden(discovery.providers(), discovery.failure());
+  }
 
+  /**
+   * Resolves and validates only the explicitly named provider across classpath {@code
+   * META-INF/services} and JPMS named-module registrations visible to {@code classLoader}, ignoring
+   * unrelated broken or colliding provider registrations.
+   */
+  private static Environment resolveNamedProvider(String preferred) {
+    return resolveNamedProvider(preferred, EnvironmentProvider.class.getClassLoader());
+  }
+
+  static Environment resolveNamedProvider(String preferred, @Nullable ClassLoader classLoader) {
+    return resolveNamedProvider(
+        preferred,
+        () -> ServiceLoader.load(EnvironmentProvider.class, classLoader).stream().spliterator());
+  }
+
+  static Environment resolveNamedProvider(
+      String preferred,
+      Supplier<Spliterator<ServiceLoader.Provider<EnvironmentProvider>>> providersSupplier) {
+    Spliterator<ServiceLoader.Provider<EnvironmentProvider>> spliterator;
+    try {
+      spliterator = providersSupplier.get();
+    } catch (ServiceConfigurationError e) {
+      throw namedResolutionFailed(preferred, e);
+    }
+
+    Set<String> declaredNames = new LinkedHashSet<>();
+    List<ServiceLoader.Provider<EnvironmentProvider>> matches = new ArrayList<>(1);
+    List<ServiceConfigurationError> readErrors = new ArrayList<>(0);
+    List<Throwable> scanErrors = new ArrayList<>(0);
+    ServiceConfigurationError resourceEnumerationError = null;
+    while (true) {
+      try {
+        boolean advanced =
+            spliterator.tryAdvance(entry -> {
+              String typeName = entry.type().getName();
+              declaredNames.add(typeName);
+              if (typeName.equals(preferred)) {
+                matches.add(entry);
+              }
+            });
+        if (!advanced) {
+          break;
+        }
+      } catch (ServiceConfigurationError e) {
+        if (isResourceEnumerationError(e)) {
+          // LazyClassPathLookupIterator leaves configs == null when getResources() fails;
+          // continuing would re-invoke getResources() in an infinite loop.
+          resourceEnumerationError = e;
+          break;
+        }
+        if (e.getCause() instanceof IOException) {
+          readErrors.add(e);
+        } else {
+          scanErrors.add(e);
+        }
+      } catch (LinkageError e) {
+        scanErrors.add(e);
+      }
+    }
+
+    if (matches.size() > 1) {
+      throw new IllegalStateException(
+          String.format(
+              "The %s system property names \"%s\", which matches %d EnvironmentProvider"
+                  + " registrations.",
+              PREFERRED_PROVIDER_PROPERTY, preferred, matches.size()));
+    }
+    if (resourceEnumerationError != null) {
+      throw namedResolutionFailed(preferred, resourceEnumerationError);
+    }
+    if (matches.size() == 1) {
+      EnvironmentProvider provider;
+      try {
+        provider = matches.get(0).get();
+      } catch (Throwable t) {
+        restoreIfInterrupted(t);
+        throw namedResolutionFailed(preferred, t);
+      }
+      var _ = validateProvider(provider);
+      return instantiateEnvironment(provider);
+    }
+    if (!readErrors.isEmpty()) {
+      ServiceConfigurationError primary = readErrors.get(0);
+      for (int i = 1; i < readErrors.size(); i++) {
+        Exceptions.addSuppressedSafe(primary, readErrors.get(i));
+      }
+      throw new IllegalStateException(
+          "Failed to read " + PROVIDER_SERVICE_RESOURCE + " service declarations.", primary);
+    }
+    IllegalStateException notFound =
+        new IllegalStateException(
+            String.format(
+                "The %s system property names \"%s\", which is not among the Strands"
+                    + " EnvironmentProviders published to ServiceLoader [%s]. Use \"%s\" to select"
+                    + " the built-in minimal environment.",
+                PREFERRED_PROVIDER_PROPERTY,
+                preferred,
+                String.join(", ", declaredNames),
+                FALLBACK_PROVIDER_NAME));
+    for (Throwable scanError : scanErrors) {
+      Exceptions.addSuppressedSafe(notFound, scanError);
+    }
+    throw notFound;
+  }
+
+  private static IllegalStateException namedResolutionFailed(String preferred, Throwable cause) {
+    return new IllegalStateException(
+        String.format(
+            "The %s system property names \"%s\", which could not be resolved cleanly from"
+                + " ServiceLoader.",
+            PREFERRED_PROVIDER_PROPERTY, preferred),
+        cause);
+  }
+
+  private static boolean isResourceEnumerationError(ServiceConfigurationError error) {
+    String message = error.getMessage();
+    return error.getCause() instanceof IOException
+        && message != null
+        && message.contains("Error locating configuration files");
+  }
+
+  /**
+   * Selects the environment to use from the given discovered providers under unoverridden
+   * priority-tier resolution.
+   */
+  static Environment resolveUnoverridden(
+      List<EnvironmentProvider> discovered, @Nullable ServiceConfigurationError discoveryFailure) {
     if (discoveryFailure != null) {
+      ImmutableList<EnvironmentProvider> loaded = ImmutableList.sortedCopyOf(BY_NAME, discovered);
       throw new IllegalStateException(
           String.format(
               "Failed to load the Strands EnvironmentProviders published to ServiceLoader; %d"
                   + " loaded successfully [%s]. Fix the offending service declaration.",
-              candidates.size(), names(candidates)),
+              loaded.size(), names(loaded)),
           discoveryFailure);
     }
-    if (!isNullOrEmpty(preferred)) {
-      return selectPreferred(candidates, preferred);
-    }
-    if (candidates.isEmpty()) {
+
+    if (discovered.isEmpty()) {
       return FALLBACK;
     }
-    checkNoCollisions(candidates);
-    return candidates.get(0).get();
-  }
 
-  /**
-   * Returns the environment from the provider named by {@link #PREFERRED_PROVIDER_PROPERTY}.
-   *
-   * <p>Only reached once discovery has completed cleanly, so every published provider is among
-   * {@code candidates} and an unmatched name really is a name for nothing.
-   */
-  private static Environment selectPreferred(
-      List<EnvironmentProvider> candidates, String preferred) {
-    if (preferred.equals(FALLBACK_PROVIDER_NAME)) {
-      return FALLBACK;
-    }
-    for (EnvironmentProvider candidate : candidates) {
-      if (candidate.getClass().getName().equals(preferred)) {
-        return candidate.get();
+    // Validate all discovered providers while selecting the highest non-empty priority tier so
+    // provider.priority() is invoked once per provider and uniqueness is enforced strictly within
+    // the winning tier.
+    Priority winningTier = null;
+    List<EnvironmentProvider> winners = new ArrayList<>(2);
+    for (EnvironmentProvider provider : discovered) {
+      Priority tier = validateProvider(provider);
+      if (winningTier == null || tier.compareTo(winningTier) > 0) {
+        winningTier = tier;
+        winners.clear();
+        winners.add(provider);
+      } else if (tier == winningTier) {
+        winners.add(provider);
       }
     }
-    throw new IllegalStateException(
-        String.format(
-            "The %s system property names \"%s\", which is not among the Strands"
-                + " EnvironmentProviders discovered on the classpath [%s]. The named provider must"
-                + " also be published to ServiceLoader. Use \"%s\" to select the built-in"
-                + " fallback environment.",
-            PREFERRED_PROVIDER_PROPERTY, preferred, names(candidates), FALLBACK_PROVIDER_NAME));
-  }
 
-  /** Checks that no two providers claim the same {@link Priority}. */
-  private static void checkNoCollisions(List<EnvironmentProvider> candidates) {
-    ListMultimap<Priority, EnvironmentProvider> byPriority = ArrayListMultimap.create(3, 1);
-    for (EnvironmentProvider candidate : candidates) {
-      byPriority.put(candidate.priority(), candidate);
-    }
-    for (Priority priority : byPriority.keySet()) {
-      List<EnvironmentProvider> claimants = byPriority.get(priority);
-      if (claimants.size() <= 1) {
-        continue;
-      }
+    if (winners.size() > 1) {
+      winners.sort(BY_NAME);
       throw new IllegalStateException(
           String.format(
-              "Multiple Strands EnvironmentProviders claim Priority.%s: [%s]. At most one provider"
-                  + " may claim a given priority. Change one provider's priority(), drop one from"
-                  + " the classpath, or name the one to use with the %s system property.",
-              priority, names(claimants), PREFERRED_PROVIDER_PROPERTY));
+              "Multiple Strands EnvironmentProviders claim winning Priority.%s: [%s]. At most one"
+                  + " provider may claim the winning priority tier. Change one provider's"
+                  + " priority(), drop one from the classpath, or name the one to use with the %s"
+                  + " system property.",
+              winningTier, names(winners), PREFERRED_PROVIDER_PROPERTY));
+    }
+
+    return instantiateEnvironment(winners.get(0));
+  }
+
+  private static Priority validateProvider(EnvironmentProvider provider) {
+    String name = provider.getClass().getName();
+    Priority priority;
+    try {
+      priority = provider.priority();
+    } catch (Throwable t) {
+      restoreIfInterrupted(t);
+      throw new IllegalStateException(
+          String.format("EnvironmentProvider \"%s\" threw from priority().", name), t);
+    }
+    if (priority == null) {
+      throw new IllegalStateException(
+          String.format("EnvironmentProvider \"%s\" returned null from priority().", name));
+    }
+    return priority;
+  }
+
+  private static Environment instantiateEnvironment(EnvironmentProvider provider) {
+    Environment environment;
+    try {
+      environment = provider.get();
+    } catch (Throwable t) {
+      restoreIfInterrupted(t);
+      throw new IllegalStateException(
+          String.format(
+              "Selected EnvironmentProvider \"%s\" threw from get().",
+              provider.getClass().getName()),
+          t);
+    }
+    if (environment == null) {
+      throw new IllegalStateException(
+          String.format(
+              "Selected EnvironmentProvider \"%s\" returned null from get().",
+              provider.getClass().getName()));
+    }
+    return environment;
+  }
+
+  private static void restoreIfInterrupted(Throwable t) {
+    if (t instanceof InterruptedException
+        || (t instanceof ServiceConfigurationError
+            && t.getCause() instanceof InterruptedException)) {
+      Thread.currentThread().interrupt();
     }
   }
 
-  /** Returns the class names of {@code providers}, for use in diagnostics. */
   private static String names(List<EnvironmentProvider> providers) {
     return providers.stream().map(provider -> provider.getClass().getName()).collect(joining(", "));
   }
 
-  /**
-   * Returns every {@link EnvironmentProvider} published to {@link ServiceLoader}.
-   *
-   * <p>The whole iteration is guarded rather than each element because {@link
-   * ServiceConfigurationError} can come from {@code hasNext()} as well as {@code next()}, and
-   * resuming a failed {@code hasNext()} would spin forever.
-   */
-  private static Discovery discover() {
+  private static Discovery discoverAll() {
+    return discoverAll(EnvironmentProvider.class.getClassLoader());
+  }
+
+  static Discovery discoverAll(@Nullable ClassLoader classLoader) {
     ImmutableList.Builder<EnvironmentProvider> providers = ImmutableList.builder();
     try {
-      providers.addAll(
-          ServiceLoader.load(
-              EnvironmentProvider.class, EnvironmentProvider.class.getClassLoader()));
+      providers.addAll(ServiceLoader.load(EnvironmentProvider.class, classLoader));
     } catch (ServiceConfigurationError e) {
+      restoreIfInterrupted(e);
       return new Discovery(providers.build(), e);
     }
     return new Discovery(providers.build(), null);
   }
 
-  /**
-   * Rejects {@link Environment} implementations published as services directly.
-   *
-   * <p>Only {@link EnvironmentProvider} is discovered, so such a declaration does nothing at all:
-   * its author believes they have configured Strands and has not.
-   */
   private static void checkForMisdeclaredEnvironments() {
+    checkForMisdeclaredEnvironments(Environment.class.getClassLoader());
+  }
+
+  static void checkForMisdeclaredEnvironments(@Nullable ClassLoader classLoader) {
     String misdeclared;
     try {
       misdeclared =
-          ServiceLoader.load(Environment.class, Environment.class.getClassLoader()).stream()
+          ServiceLoader.load(Environment.class, classLoader).stream()
               .map(provider -> provider.type().getName())
               .collect(joining(", "));
     } catch (ServiceConfigurationError e) {
