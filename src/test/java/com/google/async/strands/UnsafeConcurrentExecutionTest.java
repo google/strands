@@ -19,10 +19,12 @@ package com.google.async.strands;
 import static com.google.async.strands.Strands.async;
 import static com.google.common.truth.Truth.assertThat;
 import static java.util.concurrent.TimeUnit.SECONDS;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assume.assumeTrue;
 
 import com.google.common.util.concurrent.ListenableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ForkJoinPool;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -46,28 +48,47 @@ public class UnsafeConcurrentExecutionTest {
     CountDownLatch task2Done = new CountDownLatch(1);
 
     ListenableFuture<Void> future =
-        Strands.concurrent(
-            () -> {
-              var _ =
-                  async(
-                      () -> {
-                        task1Started.countDown();
-                        task2Done.await(); // Would deadlock under single-execution guarantee!
-                        return null;
-                      });
+        Strands.concurrent(() -> {
+          var _ =
+              async(() -> {
+                task1Started.countDown();
+                task2Done.await(); // Would deadlock under single-execution guarantee!
+                return null;
+              });
 
-              var _ =
-                  async(
-                      () -> {
-                        task1Started.await();
-                        task2Done.countDown();
-                        return null;
-                      });
+          var _ =
+              async(() -> {
+                task1Started.await();
+                task2Done.countDown();
+                return null;
+              });
 
-              return null;
-            });
+          return null;
+        });
 
     future.get(5, SECONDS);
     assertThat(future.isDone()).isTrue();
+  }
+
+  @Test
+  public void customBackingExecutor_underUnsafeProperty_rejectedWithIllegalStateException()
+      throws Exception {
+    ForkJoinPool pool = ForkJoinPool.commonPool();
+    IllegalStateException ex =
+        assertThrows(
+            IllegalStateException.class, () -> VirtualThreadFactory.taskForBackingExecutor(pool));
+    assertThat(ex)
+        .hasMessageThat()
+        .contains(VirtualThreadSupport.ALLOW_UNSAFE_CONCURRENT_EXECUTION_PROPERTY);
+    assertThat(ex).hasMessageThat().contains("backingExecutor()");
+
+    NullPointerException npe =
+        assertThrows(
+            NullPointerException.class, () -> VirtualThreadSupport.taskThreadFactory(null));
+    assertThat(npe).hasMessageThat().isEqualTo("scheduler");
+
+    CountDownLatch fallbackRan = new CountDownLatch(1);
+    VirtualThreadFactory.task().scheduler().execute(fallbackRan::countDown);
+    assertThat(fallbackRan.await(5, SECONDS)).isTrue();
   }
 }
