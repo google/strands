@@ -19,11 +19,7 @@ package com.google.async.strands;
 import static java.util.Objects.requireNonNull;
 
 import com.google.errorprone.annotations.concurrent.GuardedBy;
-import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.Collections;
-import java.util.IdentityHashMap;
-import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
@@ -160,55 +156,14 @@ abstract class AbstractSequentialStream<T extends @Nullable Object, S extends Ba
       }
     }
 
-    // Reference identity is intentional: Throwable deduplication and cycle checks use identity.
-    @SuppressWarnings("ReferenceEquality")
     private static void addSuppressedSafely(Throwable primary, Throwable secondary) {
-      if (primary == secondary) {
-        return;
-      }
       try {
-        for (Throwable existing : primary.getSuppressed()) {
-          if (existing == secondary) {
-            return;
-          }
+        if (!Exceptions.isReachable(secondary, primary)) {
+          Exceptions.addSuppressedIfAbsent(primary, secondary);
         }
-        if (isReachable(secondary, primary)) {
-          return;
-        }
-        primary.addSuppressed(secondary);
       } catch (Throwable ignored) {
         // Match OpenJDK Streams.composeWithExceptions: keep remaining close handlers running.
       }
-    }
-
-    // Reference identity is intentional: Throwable reachability graphs are keyed by identity.
-    @SuppressWarnings("ReferenceEquality")
-    private static boolean isReachable(Throwable start, Throwable target) {
-      Set<Throwable> visited = Collections.newSetFromMap(new IdentityHashMap<>());
-      ArrayDeque<Throwable> stack = new ArrayDeque<>();
-      visited.add(start);
-      stack.push(start);
-      while (!stack.isEmpty()) {
-        Throwable node = stack.pop();
-        Throwable cause = node.getCause();
-        if (cause != null) {
-          if (cause == target) {
-            return true;
-          }
-          if (visited.add(cause)) {
-            stack.push(cause);
-          }
-        }
-        for (Throwable sup : node.getSuppressed()) {
-          if (sup == target) {
-            return true;
-          }
-          if (visited.add(sup)) {
-            stack.push(sup);
-          }
-        }
-      }
-      return false;
     }
   }
 
