@@ -66,9 +66,9 @@ public final class ResultTest {
     assertThat(result.map(v -> v == null ? "was-null" : v)).isEqualTo(Result.ofValue("was-null"));
     assertThat(result.flatMap(v -> Result.ofValue(v == null ? "flat-null" : v)))
         .isEqualTo(Result.ofValue("flat-null"));
-    assertThat(result.getOrElse(ResultTest::unreached)).isNull();
+    assertThat(result.getOrElse(ResultTest::unreachedString)).isNull();
     assertThat(result.getOrThrow(ResultTest::unreachedException)).isNull();
-    String folded = result.fold(v -> v == null ? "fold-null" : v, ResultTest::unreached);
+    String folded = result.fold(v -> v == null ? "fold-null" : v, ResultTest::unreachedString);
     assertThat(folded).isEqualTo("fold-null");
   }
 
@@ -443,8 +443,8 @@ public final class ResultTest {
     assertThat(ok.flatMap(_ -> Result.ofFailure(err)).failure()).isSameInstanceAs(err);
 
     Result<Integer> failed = Result.ofFailure(err);
-    assertThat(failed.map(ResultTest::unreached)).isSameInstanceAs(failed);
-    assertThat(failed.flatMap(ResultTest::unreached)).isSameInstanceAs(failed);
+    assertThat(failed.map(ResultTest::unreachedString)).isSameInstanceAs(failed);
+    assertThat(failed.flatMap(ResultTest::unreachedResult)).isSameInstanceAs(failed);
   }
 
   @Test
@@ -456,18 +456,18 @@ public final class ResultTest {
         .isEqualTo(Result.ofValue("any:io-msg"));
     assertThat(failed.recover(IOException.class, e -> "io:" + e.getMessage()))
         .isEqualTo(Result.ofValue("io:io-msg"));
-    assertThat(failed.recover(IllegalArgumentException.class, ResultTest::unreached))
+    assertThat(failed.recover(IllegalArgumentException.class, ResultTest::unreachedString))
         .isSameInstanceAs(failed);
     assertThat(
             failed.recover(
                 t -> Objects.equals(t.getMessage(), "io-msg"), t -> "pred:" + t.getMessage()))
         .isEqualTo(Result.ofValue("pred:io-msg"));
-    assertThat(failed.recover(_ -> false, ResultTest::unreached)).isSameInstanceAs(failed);
+    assertThat(failed.recover(_ -> false, ResultTest::unreachedString)).isSameInstanceAs(failed);
 
     Result<String> ok = Result.ofValue("good");
-    assertThat(ok.recover(ResultTest::unreached)).isSameInstanceAs(ok);
-    assertThat(ok.recover(IOException.class, ResultTest::unreached)).isSameInstanceAs(ok);
-    assertThat(ok.recover(ResultTest::unreachedPredicate, ResultTest::unreached))
+    assertThat(ok.recover(ResultTest::unreachedString)).isSameInstanceAs(ok);
+    assertThat(ok.recover(IOException.class, ResultTest::unreachedString)).isSameInstanceAs(ok);
+    assertThat(ok.recover(ResultTest::unreachedPredicate, ResultTest::unreachedString))
         .isSameInstanceAs(ok);
   }
 
@@ -496,7 +496,7 @@ public final class ResultTest {
                     })
                 .failure())
         .isSameInstanceAs(secondary);
-    assertThat(failed.flatRecover(IllegalArgumentException.class, ResultTest::unreached))
+    assertThat(failed.flatRecover(IllegalArgumentException.class, ResultTest::unreachedResult))
         .isSameInstanceAs(failed);
 
     // Predicate: returns both Ok and Failed; non-matching skips callback.
@@ -511,12 +511,13 @@ public final class ResultTest {
     assertThat(
             failed.flatRecover(Predicate.isEqual(io), _ -> Result.ofFailure(secondary)).failure())
         .isSameInstanceAs(secondary);
-    assertThat(failed.flatRecover(_ -> false, ResultTest::unreached)).isSameInstanceAs(failed);
+    assertThat(failed.flatRecover(_ -> false, ResultTest::unreachedResult))
+        .isSameInstanceAs(failed);
 
     Result<String> ok = Result.ofValue("ok");
-    assertThat(ok.flatRecover(ResultTest::unreached)).isSameInstanceAs(ok);
-    assertThat(ok.flatRecover(IOException.class, ResultTest::unreached)).isSameInstanceAs(ok);
-    assertThat(ok.flatRecover(ResultTest::unreachedPredicate, ResultTest::unreached))
+    assertThat(ok.flatRecover(ResultTest::unreachedResult)).isSameInstanceAs(ok);
+    assertThat(ok.flatRecover(IOException.class, ResultTest::unreachedResult)).isSameInstanceAs(ok);
+    assertThat(ok.flatRecover(ResultTest::unreachedPredicate, ResultTest::unreachedResult))
         .isSameInstanceAs(ok);
   }
 
@@ -568,7 +569,7 @@ public final class ResultTest {
     assertThat(ok.getOrDefault("def")).isEqualTo("val");
     assertThat(failed.getOrDefault("def")).isEqualTo("def");
 
-    assertThat(ok.getOrElse(ResultTest::unreached)).isEqualTo("val");
+    assertThat(ok.getOrElse(ResultTest::unreachedString)).isEqualTo("val");
     assertThat(failed.getOrElse(t -> "else:" + t.getMessage())).isEqualTo("else:boom");
 
     assertThat(ok.getOrThrow(ResultTest::unreachedException)).isEqualTo("val");
@@ -581,8 +582,8 @@ public final class ResultTest {
             IOException.class, () -> failed.getOrThrow(t -> new IOException("checked", t)));
     assertThat(checkedThrown).hasCauseThat().isSameInstanceAs(io);
 
-    String okFolded = ok.fold(s -> "ok:" + s, ResultTest::unreached);
-    String failedFolded = failed.fold(ResultTest::unreached, t -> "fail:" + t.getMessage());
+    String okFolded = ok.fold(s -> "ok:" + s, ResultTest::unreachedString);
+    String failedFolded = failed.fold(ResultTest::unreachedString, t -> "fail:" + t.getMessage());
     assertThat(okFolded).isEqualTo("ok:val");
     assertThat(failedFolded).isEqualTo("fail:boom");
 
@@ -794,8 +795,8 @@ public final class ResultTest {
       assertThrows(NullPointerException.class, () -> r.getOrElse(null));
       assertThrows(NullPointerException.class, () -> r.getOrThrow(null));
 
-      assertThrows(NullPointerException.class, () -> r.fold(null, ResultTest::unreached));
-      assertThrows(NullPointerException.class, () -> r.fold(ResultTest::unreached, null));
+      assertThrows(NullPointerException.class, () -> r.fold(null, ResultTest::unreachedString));
+      assertThrows(NullPointerException.class, () -> r.fold(ResultTest::unreachedString, null));
     }
   }
 
@@ -850,7 +851,11 @@ public final class ResultTest {
     assertThat(unwrapViaSwitch(Result.ofValue("ok"))).isTrue();
   }
 
-  private static <R> R unreached(Object unused) {
+  private static String unreachedString(Object unused) {
+    throw new AssertionError("should not run");
+  }
+
+  private static Result<String> unreachedResult(Object unused) {
     throw new AssertionError("should not run");
   }
 
