@@ -17,8 +17,11 @@
 package com.google.async.strands;
 
 import static com.google.common.truth.Truth.assertThat;
+import static java.util.concurrent.TimeUnit.SECONDS;
 import static java.util.stream.Collectors.toList;
+import static org.junit.Assert.assertThrows;
 
+import com.google.async.strands.Environment.UnhandledSource;
 import com.google.async.strands.Gatherers.ResultFlattenPusher;
 import com.google.async.strands.Gatherers.ResultIdentityPusher;
 import com.google.async.strands.testing.StrandsRule;
@@ -26,6 +29,7 @@ import com.google.async.strands.testing.StrandsRule.InStrand;
 import java.io.IOException;
 import java.time.Duration;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -159,27 +163,26 @@ public final class OrderedGathererTest {
     AtomicBoolean secondTaskInterrupted = new AtomicBoolean(false);
 
     var _ =
-        strands.run(
-            () ->
-                Stream.of(1, 2)
-                    .gather(
-                        OrderedGatherer.create(
-                            new FluentGatherer.Options(Scope.current(), 8, 2, Duration.ZERO, true),
-                            i -> {
-                              if (i == 1) {
-                                return 1;
-                              }
-                              secondTaskStarted.set(true);
-                              try {
-                                Thread.sleep(10000);
-                              } catch (InterruptedException e) {
-                                secondTaskInterrupted.set(true);
-                                throw e;
-                              }
-                              return 2;
-                            },
-                            ResultIdentityPusher.instance()))
-                    .findFirst());
+        strands.run(() ->
+            Stream.of(1, 2)
+                .gather(
+                    OrderedGatherer.create(
+                        new FluentGatherer.Options(Scope.current(), 8, 2, Duration.ZERO, true),
+                        i -> {
+                          if (i == 1) {
+                            return 1;
+                          }
+                          secondTaskStarted.set(true);
+                          try {
+                            Thread.sleep(10000);
+                          } catch (InterruptedException e) {
+                            secondTaskInterrupted.set(true);
+                            throw e;
+                          }
+                          return 2;
+                        },
+                        ResultIdentityPusher.instance()))
+                .findFirst());
 
     assertThat(secondTaskStarted.get()).isTrue();
     assertThat(secondTaskInterrupted.get()).isTrue();
@@ -239,19 +242,18 @@ public final class OrderedGathererTest {
                       }
                     },
                     ResultIdentityPusher.instance()))
-            .peek(
-                r -> {
-                  if (r.isOk() && r.value() == 1) {
-                    try {
-                      // Wait until element 2's background timeout thread has transitioned it to
-                      // State.TIMEOUT and interrupted its thread before OrderedGatherer.flush()
-                      // calls awaitResult() on it.
-                      element2TimedOut.await();
-                    } catch (InterruptedException e) {
-                      Thread.currentThread().interrupt();
-                    }
-                  }
-                })
+            .peek(r -> {
+              if (r.isOk() && r.value() == 1) {
+                try {
+                  // Wait until element 2's background timeout thread has transitioned it to
+                  // State.TIMED_OUT and interrupted its thread before OrderedGatherer.flush()
+                  // calls awaitResult() on it.
+                  element2TimedOut.await();
+                } catch (InterruptedException e) {
+                  Thread.currentThread().interrupt();
+                }
+              }
+            })
             .collect(toList());
 
     assertThat(results).hasSize(2);
@@ -383,22 +385,21 @@ public final class OrderedGathererTest {
     CountDownLatch latch = new CountDownLatch(1);
 
     Strand<List<Result<Integer>>> runner =
-        Strands.async(
-            () ->
-                Stream.iterate(0, i -> i + 1)
-                    .limit(10)
-                    .peek(i -> totalPulled.incrementAndGet())
-                    .gather(
-                        OrderedGatherer.create(
-                            new FluentGatherer.Options(Scope.current(), 5, 1, Duration.ZERO, true),
-                            i -> {
-                              if (i == 0) {
-                                latch.await();
-                              }
-                              return i;
-                            },
-                            ResultIdentityPusher.instance()))
-                    .toList());
+        Strands.async(() ->
+            Stream.iterate(0, i -> i + 1)
+                .limit(10)
+                .peek(i -> totalPulled.incrementAndGet())
+                .gather(
+                    OrderedGatherer.create(
+                        new FluentGatherer.Options(Scope.current(), 5, 1, Duration.ZERO, true),
+                        i -> {
+                          if (i == 0) {
+                            latch.await();
+                          }
+                          return i;
+                        },
+                        ResultIdentityPusher.instance()))
+                .toList());
 
     Thread.sleep(200);
 
@@ -408,5 +409,103 @@ public final class OrderedGathererTest {
     List<Result<Integer>> results = runner.await();
     assertThat(results).hasSize(10);
     assertThat(totalPulled.get()).isEqualTo(10);
+  }
+
+  @Test
+  public void withTimeoutFastCompletionShortCircuitAndTimeout_zeroUnhandledEscalations()
+      throws Exception {
+    List<UnhandledSource> escalations = new CopyOnWriteArrayList<>();
+    Environment env =
+        Environment.configureOverlay()
+            .unhandledExceptionHandler((source, cause) -> escalations.add(source))
+            .overlay(Environment.defaultEnvironment());
+
+    Strands.concurrent(
+            env,
+            () -> {
+              // Fast completion with non-zero timeout cancels timer cleanly.
+              List<Result<Integer>> fast =
+                  Stream.of(1, 2, 3)
+                      .gather(
+                          OrderedGatherer.create(
+                              new FluentGatherer.Options(
+                                  Scope.current(), 8, 3, Duration.ofSeconds(5), true),
+                              i -> i * 10,
+                              ResultIdentityPusher.instance()))
+                      .collect(toList());
+              assertThat(fast.stream().map(Result::value)).containsExactly(10, 20, 30).inOrder();
+
+              // Short-circuit leaves remaining CANCEL_AND_DISCARD tasks without escalation.
+              var first =
+                  Stream.of(1, 2)
+                      .gather(
+                          OrderedGatherer.create(
+                              new FluentGatherer.Options(
+                                  Scope.current(), 8, 2, Duration.ofSeconds(5), true),
+                              i -> {
+                                if (i == 2) {
+                                  new CountDownLatch(1).await();
+                                }
+                                return i;
+                              },
+                              ResultIdentityPusher.instance()))
+                      .findFirst();
+              assertThat(first.orElseThrow().value()).isEqualTo(1);
+
+              // Expiring timeout delivers TimeoutException cleanly.
+              List<Result<Integer>> timedOut =
+                  Stream.of(1)
+                      .gather(
+                          OrderedGatherer.create(
+                              new FluentGatherer.Options(
+                                  Scope.current(), 8, 1, Duration.ofMillis(10), true),
+                              i -> {
+                                new CountDownLatch(1).await();
+                                return i;
+                              },
+                              ResultIdentityPusher.instance()))
+                      .collect(toList());
+              assertThat(timedOut.get(0).failure()).isInstanceOf(TimeoutException.class);
+              return null;
+            })
+        .get(5, SECONDS);
+
+    assertThat(escalations).isEmpty();
+  }
+
+  @Test
+  public void downstreamRuntimeException_cancelsRemainingBufferedStrands() throws Exception {
+    CountDownLatch secondStarted = new CountDownLatch(1);
+    CountDownLatch secondInterrupted = new CountDownLatch(1);
+    IllegalStateException downstreamBoom = new IllegalStateException("downstream-boom");
+
+    var stream =
+        Stream.of(1, 2)
+            .gather(
+                OrderedGatherer.create(
+                    new FluentGatherer.Options(Scope.current(), 4, 2, Duration.ZERO, true),
+                    i -> {
+                      if (i == 2) {
+                        secondStarted.countDown();
+                        try {
+                          new CountDownLatch(1).await();
+                        } catch (InterruptedException e) {
+                          secondInterrupted.countDown();
+                          throw e;
+                        }
+                      }
+                      assertThat(secondStarted.await(5, SECONDS)).isTrue();
+                      return i;
+                    },
+                    ResultIdentityPusher.instance()));
+    IllegalStateException thrown =
+        assertThrows(
+            IllegalStateException.class,
+            () ->
+                stream.forEach(r -> {
+                  throw downstreamBoom;
+                }));
+    assertThat(thrown).isSameInstanceAs(downstreamBoom);
+    assertThat(secondInterrupted.await(5, SECONDS)).isTrue();
   }
 }
