@@ -32,15 +32,24 @@ import org.junit.runners.JUnit4;
 public class VirtualThreadSupportTest {
 
   @Test
+  public void taskThreadFactory_nullScheduler_throwsNullPointerException() {
+    NullPointerException npe =
+        assertThrows(
+            NullPointerException.class, () -> VirtualThreadSupport.taskThreadFactory(null));
+    assertThat(npe).hasMessageThat().isEqualTo("scheduler");
+  }
+
+  @Test
   public void taskThreadFactory_returnsWorkingFactory() throws Exception {
-    ThreadFactory factory = VirtualThreadSupport.taskThreadFactory();
+    ThreadFactory factory =
+        VirtualThreadSupport.taskThreadFactory(VirtualThreadSupport.createTaskScheduler(null));
     CountDownLatch latch = new CountDownLatch(1);
     Thread thread = factory.newThread(latch::countDown);
 
     assertThat(thread.isVirtual()).isTrue();
     assertThat(thread.getName()).startsWith("Strands-Task-Virtual-");
     thread.start();
-    latch.await();
+    assertThat(latch.await(5, SECONDS)).isTrue();
   }
 
   @Test
@@ -64,6 +73,7 @@ public class VirtualThreadSupportTest {
 
     assertThat(ex).hasMessageThat().contains("--add-opens java.base/java.lang=ALL-UNNAMED");
     assertThat(ex).hasMessageThat().contains("allowUnsafeConcurrentExecution=true");
+    assertThat(ex).hasMessageThat().contains("backingExecutor()");
   }
 
   @Test
@@ -77,6 +87,7 @@ public class VirtualThreadSupportTest {
     assertThat(ex).hasCauseThat().isSameInstanceAs(cause);
     assertThat(ex).hasMessageThat().contains("Failed to reflectively configure");
     assertThat(ex).hasMessageThat().contains("allowUnsafeConcurrentExecution=true");
+    assertThat(ex).hasMessageThat().contains("backingExecutor()");
   }
 
   @Test
@@ -105,16 +116,15 @@ public class VirtualThreadSupportTest {
     // Under the single-execution guarantee, task 1 waiting for task 2 would deadlock,
     // because task 2 could never execute while task 1 occupies the sequential carrier.
     factory
-        .newThread(
-            () -> {
-              task1Started.countDown();
-              try {
-                task2Done.await();
-                task1Done.countDown();
-              } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-              }
-            })
+        .newThread(() -> {
+          task1Started.countDown();
+          try {
+            task2Done.await();
+            task1Done.countDown();
+          } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+          }
+        })
         .start();
 
     task1Started.await();

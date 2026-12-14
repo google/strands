@@ -559,9 +559,9 @@ Scopes**, each bound to an **External Completion Handle**:
 
 | Operation | Argument Validation | Cancels | Completion & Ordering Contract |
 | :--- | :--- | :---: | :--- |
-| **Non-Joining Cancellation** | — | Yes (unconditional) | Resolves the handle immediately (permanently winning over later *Terminated* resolution; `[CORE-EXEC-3]` #2 boundary case) and cooperatively interrupts the Top-Level Scope regardless of caller hint. |
+| **Non-Joining Cancellation** | — | Yes (unconditional) | Non-blocking and non-suspending: resolves the handle immediately (permanently winning over later *Terminated* resolution; `[CORE-EXEC-3]` #2 boundary case) and cooperatively interrupts the Top-Level Scope regardless of caller hint. |
 | **Termination Join** *(unbounded / bounded `>= 0`)* | Rejects null or `< 0` before inspecting termination | — | Returns immediately without suspending or checking caller interruption when already *Terminated* or on a `0`-duration non-mutating check; otherwise waits interruptibly until *Terminated* without cancelling, establishing `[CORE-EXEC-3]` #2 *happens-before* (returns a completion indicator on bounded waits for idempotent retry; clears the caller's interrupted condition on waiter interrupt). |
-| **Termination Listener** | Rejects null listener or target (§1.4) | — | Runs **once** after *Terminated* (immediately if already *Terminated*), establishing `[CORE-EXEC-3]` #2 *happens-before* across all paths (normal, failure, direct cancellation unwinding, Stage 1 pre-cancel, Stage 2 install failure) — contrasting with ordinary handle completion listeners, which fire immediately on direct handle cancellation before unwinding finishes while firing at *Terminated* on normal or failure completion. |
+| **Termination Listener** | Rejects null listener or target (§1.4) | — | Non-blocking and non-suspending registration: runs **once** after *Terminated* (immediately if already *Terminated*), without inheriting Strands-internal or absorbed Virtual Thread interruption state, establishing `[CORE-EXEC-3]` #2 *happens-before* across all paths (normal, failure, direct cancellation unwinding, Stage 1 pre-cancel, Stage 2 install failure) — contrasting with ordinary handle completion listeners, which fire immediately on direct handle cancellation before unwinding finishes while firing at *Terminated* on normal or failure completion. |
 | **Joining Cancellation** *(unbounded / bounded `>= 0`)* | Rejects null or `< 0` before cancelling (§1.4) | Yes (unconditional) | Performs **Non-Joining Cancellation** followed by an unbounded or bounded **Termination Join** on that handle's own backed execution (clears the caller's interrupted condition and raises interruption if interrupted while waiting, while cancellation remains in effect). |
 
 * **Unwinding Cleanup & Listener Isolation**:
@@ -572,8 +572,12 @@ Scopes**, each bound to an **External Completion Handle**:
     failure (including non-interruption suppressed failures) escalates to
     `[ENV-ERR-1]` as **Undelivered Cancellation Cleanup Failure**
     (`[CORE-FAIL-4]` #3).
-  * *Listener Exception Isolation*: Listener-dispatch exceptions are isolated so
-    remaining registered termination listeners still run.
+  * *Listener Exception Isolation*: Listener-dispatch exceptions are trapped so
+    remaining registered termination listeners still run. Isolation covers
+    thrown exceptions only; Strands does not isolate shared global or thread
+    state (such as thread-locals or caller-mutated thread interruption status)
+    across listeners executing on the same thread (for example, via a direct
+    executor).
 
 ---
 
@@ -679,7 +683,14 @@ cause per `[CORE-STRAND-1]` and `[CORE-FAIL-1]`:
 
 * **Cause Unwrapping**: External execution wrappers with a non-null cause and
   nested failure-propagation wrappers are normalized at the bridge boundary per
-  `[CORE-FAIL-1]`.
+  `[CORE-FAIL-1]`. Externally cancelled `Future`s preserve the
+  `CancellationException` thrown by `Future.get()` (including its message,
+  cause, and suppressed exceptions), synthesizing a blank
+  `CancellationException` only if `isCancelled()` is true and `get()` returns
+  normally without throwing. Compliant already-done `Future`s (`isDone() ==
+  true`) must complete immediately from `get()` without blocking (if `get()`
+  checks caller interruption first, it must clear the interrupted condition so a
+  single retry completes without looping).
 * **Upstream Cancellation Forwarding & Synchronous Finalization**: When an
   early-termination trigger first transitions a **Non-Terminal** bridged Strand
   into *Cancelling* (`[CORE-STRAND-1]` — duplicate or post-**Terminal** triggers
@@ -936,8 +947,10 @@ Secondary, unwinding, and hidden failures follow three dispositions:
    `[CORE-EXEC-6]` #1 (`[CORE-SCOPE-7]`), or an **Outcome-Less Managed
    Execution** interrupted by Scope Shutdown unwinds with an
    `InterruptedException` (directly or after `[CORE-FAIL-1]` #2 unwrap
-   normalization), that exception is absorbed (restoring the thread's
-   interrupted condition), while suppressed entries carried on it (including any
+   normalization), that exception is absorbed (restoring the unwinding Virtual
+   Thread's interrupted condition while it is still executing, without leaking
+   interruption into post-exit finalization or listener dispatch), while
+   suppressed entries carried on it (including any
    transferred during unwrap normalization) are normalized per `[CORE-FAIL-1]`
    #2 and traversed recursively and cycle-safely — absorbing nested
    `InterruptedException`s while routing all non-interruption suppressed
