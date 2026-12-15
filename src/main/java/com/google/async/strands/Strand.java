@@ -16,176 +16,208 @@
 
 package com.google.async.strands;
 
-import static java.util.Objects.requireNonNull;
-
+import com.google.errorprone.annotations.CanIgnoreReturnValue;
 import java.time.Duration;
+import java.util.Optional;
 import org.jspecify.annotations.Nullable;
 
-/** Represents the execution of a virtual thread that returns a value. */
+/**
+ * Multi-reader handle in an owning scope tracking an asynchronous outcome, an outcome-delivered
+ * status, and a monotonic scope-exit policy.
+ */
 public sealed interface Strand<T extends @Nullable Object> permits AbstractStrand {
 
-  /** Returns the current state of this Strand. */
+  /**
+   * Returns the current lifecycle {@link State} of this strand.
+   *
+   * <p>Passive, unscoped, thread-safe, and non-blocking; never exposes the outcome or marks it
+   * delivered.
+   */
   State state();
 
-  /** Cancels an incomplete Strand. */
+  /**
+   * Cooperatively cancels this strand without blocking.
+   *
+   * <p>Unscoped, thread-safe, and idempotent. Unconditionally transitions this strand's scope-exit
+   * policy to {@code Cancel and Discard} (even if already terminal) and initiates {@link
+   * State#CANCELLED} via {@link State#CANCELLING} if non-terminal, without marking its outcome
+   * delivered.
+   */
   void cancel();
 
   /**
-   * Waits indefinitely for the Strand's task to complete and returns its result.
+   * Explicitly assigns the {@code Await and Report} scope-exit policy to this strand.
    *
-   * <p>If the Strand's task is already complete, this will return immediately.
+   * <p>Requires the current scope to equal this strand's exact {@code Open} owning scope.
+   * Idempotent if already {@code Await and Report}; throws {@link IllegalStateException} if the
+   * policy is already {@code Cancel and Discard} or if called outside the exact {@code Open} owning
+   * scope.
    *
-   * <p>If the Strand's task failed with <i>any</i> exception (including non-checked exceptions),
-   * this will rethrow that exception wrapped in a {@link FailedTaskException}. The {@code Strand}
-   * will have a {@link State#FAILED} state, except if the {@code Strand} was cancelled with {@link
-   * #cancel()}, in which case the {@code Strand} will have a {@link State#CANCELLED} state and this
-   * will throw a {@link FailedTaskException} with a {@link
-   * java.util.concurrent.CancellationException} cause.
-   *
-   * @throws FailedTaskException if the task failed with an exception rather than returning a result
-   * @throws InterruptedException if the current thread was interrupted while waiting for the Strand
-   *     to complete
-   * @throws IllegalStateException if called from anywhere other than the scope that created this
-   *     Strand
+   * @return {@code this} for fluent chaining
    */
-  default T await() throws InterruptedException {
-    return await(Duration.ZERO);
-  }
+  @CanIgnoreReturnValue
+  Strand<T> onScopeExitAwaitAndReport();
 
   /**
-   * Waits with a {@code timeout} for the task to complete and returns its result.
+   * Explicitly assigns the {@code Cancel and Discard} scope-exit policy to this strand.
    *
-   * <p>If the Strand's task failed with <i>any</i> exception (including non-checked exceptions),
-   * this will rethrow that exception wrapped in a {@link FailedTaskException}. The {@code Strand}
-   * will have a {@link State#FAILED} state, except if either of the following apply:
+   * <p>Requires the current scope to equal this strand's exact {@code Open} owning scope.
+   * Idempotent if already {@code Cancel and Discard}; throws {@link IllegalStateException} if
+   * called outside the exact {@code Open} owning scope.
    *
-   * <ul>
-   *   <li>The {@code timeout} was reached, in which case the {@code Strand} will have a {@link
-   *       State#TIMEOUT} state and this will throw a {@link FailedTaskException} with a {@link
-   *       java.util.concurrent.TimeoutException} cause.
-   *   <li>The {@code Strand} was cancelled with {@link #cancel()}, in which case the {@code Strand}
-   *       will have a {@link State#CANCELLED} state and this will throw a {@link
-   *       FailedTaskException} with a {@link java.util.concurrent.CancellationException} cause.
-   * </ul>
-   *
-   * <p>If the Strand's task is already complete, this will return immediately.
-   *
-   * @param timeout the maximum duration to wait for the Strand's task to complete, {@link
-   *     Duration#ZERO} indicates there is no timeout and behaves the same as calling {@link
-   *     #await()}
-   * @throws FailedTaskException if the task failed with an exception rather than returning a
-   *     result, the {@code timeout} was reached, or the {@code Strand} was cancelled
-   * @throws InterruptedException if the current thread was interrupted while waiting for the Strand
-   *     to complete; this is <i>not</i> the same as the task's thread being interrupted which
-   *     results in a {@code FailedTaskException} will be thrown with an {@code
-   *     InterruptedException} cause
-   * @throws IllegalStateException if called from anywhere other than the scope that created this
-   *     Strand
+   * @return {@code this} for fluent chaining
    */
-  T await(Duration timeout) throws InterruptedException;
+  @CanIgnoreReturnValue
+  Strand<T> onScopeExitCancelAndDiscard();
 
   /**
-   * Waits indefinitely for the Strand's task to complete and returns a {@link Result} that wraps
-   * the successful result or the exception it failed with.
+   * Waits indefinitely for this strand to reach a terminal state and returns its result value, or
+   * throws {@link FailedTaskException} wrapping its failure cause.
    *
-   * <p>If the Strand's task failed with <i>any</i> exception (including non-checked exceptions),
-   * the {@code Result} will contain that exception. The {@code Strand} will have a {@link
-   * State#FAILED} state, except if the {@code Strand} was cancelled with {@link #cancel()}, in
-   * which case the {@code Strand} will have a {@link State#CANCELLED} state and the {@code Result}
-   * will contain a {@link java.util.concurrent.CancellationException}.
+   * <p>Marks this strand's outcome delivered upon delivery. Interrupting the waiting caller
+   * detaches cleanly without mutating this strand, clears the caller's interrupted status, and
+   * throws {@link InterruptedException}.
    *
-   * <p>If the Strand's task is already complete, this will return immediately.
-   *
-   * @throws InterruptedException if the current thread was interrupted while waiting for the Strand
-   *     to complete
-   * @throws IllegalStateException if called from anywhere other than the scope that created this
-   *     Strand
+   * @throws FailedTaskException if this strand terminated in a failed outcome
+   * @throws InterruptedException if the calling thread was interrupted while waiting
+   * @throws IllegalStateException if called outside this strand's owning scope or a descendant
+   *     scope
    */
-  default Result<T> awaitResult() throws InterruptedException {
-    try {
-      return Result.ofValue(await());
-    } catch (FailedTaskException e) {
-      return Result.ofFailure(requireNonNull(e.getCause()));
-    }
-  }
+  T await() throws InterruptedException;
 
   /**
-   * Waits up to a timeout for the Strand's task to complete and returns a {@link Result} that wraps
-   * the successful result or the exception it failed with.
+   * Waits indefinitely for this strand to reach a terminal state and returns its containerized
+   * {@link Result} without throwing the strand's failure.
    *
-   * <p>If the Strand's task failed with <i>any</i> exception (including non-checked exceptions),
-   * the {@code Result} will contain that exception, except if either of the following apply:
+   * <p>Marks this strand's outcome delivered upon delivery. Interrupting the waiting caller
+   * detaches cleanly without mutating this strand, clears the caller's interrupted status, and
+   * throws {@link InterruptedException}.
    *
-   * <ul>
-   *   <li>The {@code timeout} was reached, in which case the {@code Strand} will have a {@link
-   *       State#TIMEOUT} state and the {@code Result} will contain a {@link TimeoutException}.
-   *   <li>The {@code Strand} was cancelled with {@link #cancel()}, in which case the {@code Strand}
-   *       will have a {@link State#CANCELLED} state and the {@code Result} will contain a {@link
-   *       java.util.concurrent.CancellationException}.
-   * </ul>
-   *
-   * <p>If the Strand's task is already complete, this will return immediately.
-   *
-   * @param timeout the maximum duration to wait for the Strand's task to complete, {@link
-   *     Duration#ZERO} indicates there is no timeout and behaves the same as calling {@link
-   *     #awaitResult()}
-   * @throws InterruptedException if the current thread was interrupted while waiting for the Strand
-   *     to complete
-   * @throws IllegalStateException if called from anywhere other than the scope that created this
-   *     Strand
+   * @throws InterruptedException if the calling thread was interrupted while waiting
+   * @throws IllegalStateException if called outside this strand's owning scope or a descendant
+   *     scope
    */
-  default Result<T> awaitResult(Duration timeout) throws InterruptedException {
-    try {
-      return Result.ofValue(await(timeout));
-    } catch (FailedTaskException e) {
-      return Result.ofFailure(requireNonNull(e.getCause()));
-    }
-  }
+  Result<T> awaitResult() throws InterruptedException;
 
-  /** State of the Strand. */
-  public enum State {
-    /** The strand has been created, but has not been allocated a virtual thread. */
-    CREATED(false),
-    /** The Strand has been allocated a virtual thread and is ready to run. */
+  /**
+   * Waits up to {@code timeout} for this strand to reach a terminal state; if {@code timeout}
+   * elapses while non-terminal, transitions its policy to {@code Cancel and Discard}, initiates
+   * {@link State#TIMED_OUT}, waits until terminal cleanup completes, and delivers the final outcome
+   * in propagating mode.
+   *
+   * <p>{@link Duration#ZERO} is an immediate 0 ms deadline (never infinite).
+   *
+   * @throws NullPointerException if {@code timeout} is {@code null}
+   * @throws FailedTaskException if this strand terminated in a failed outcome (including timeout)
+   * @throws InterruptedException if the calling thread was interrupted while waiting (clearing the
+   *     caller's interrupted status per standard Java convention)
+   * @throws IllegalArgumentException if {@code timeout} is negative
+   * @throws IllegalStateException if called outside this strand's owning scope or a descendant
+   *     scope
+   */
+  T awaitCancellingAfter(Duration timeout) throws InterruptedException;
+
+  /**
+   * Waits up to {@code timeout} for this strand to reach a terminal state; if {@code timeout}
+   * elapses while non-terminal, transitions its policy to {@code Cancel and Discard}, initiates
+   * {@link State#TIMED_OUT}, waits until terminal cleanup completes, and returns its containerized
+   * {@link Result}.
+   *
+   * <p>{@link Duration#ZERO} is an immediate 0 ms deadline (never infinite).
+   *
+   * @throws NullPointerException if {@code timeout} is {@code null}
+   * @throws InterruptedException if the calling thread was interrupted while waiting (clearing the
+   *     caller's interrupted status per standard Java convention)
+   * @throws IllegalArgumentException if {@code timeout} is negative
+   * @throws IllegalStateException if called outside this strand's owning scope or a descendant
+   *     scope
+   */
+  Result<T> awaitResultCancellingAfter(Duration timeout) throws InterruptedException;
+
+  /**
+   * Non-mutating immediate check returning this strand's terminal {@link Result} if already
+   * terminal (marking its outcome delivered), or {@link Optional#empty()} if still non-terminal
+   * (including while {@link State#CANCELLING}).
+   *
+   * @throws IllegalStateException if called outside this strand's owning scope or a descendant
+   *     scope
+   */
+  Optional<Result<T>> observeResultNow();
+
+  /**
+   * Non-mutating bounded wait up to {@code timeout} returning this strand's terminal {@link Result}
+   * if it reaches a terminal state within {@code timeout} (marking its outcome delivered), or
+   * {@link Optional#empty()} if still non-terminal.
+   *
+   * <p>Never mutates, cancels, or times out this strand. {@link Duration#ZERO} performs an
+   * immediate non-suspending check without checking caller interruption.
+   *
+   * @throws NullPointerException if {@code timeout} is {@code null}
+   * @throws InterruptedException if the calling thread was interrupted while waiting (clearing the
+   *     caller's interrupted status per standard Java convention)
+   * @throws IllegalArgumentException if {@code timeout} is negative
+   * @throws IllegalStateException if called outside this strand's owning scope or a descendant
+   *     scope
+   */
+  Optional<Result<T>> observeResultFor(Duration timeout) throws InterruptedException;
+
+  /**
+   * Bounded observation up to {@code timeout} that returns this strand's terminal {@link Result}
+   * (marking its outcome delivered) if it completes before the deadline; if the deadline expires
+   * first while non-terminal, transitions its policy to {@code Cancel and Discard}, initiates
+   * {@link State#TIMED_OUT}, and returns {@link Optional#empty()} without waiting for managed
+   * execution unwinding and without marking the outcome delivered.
+   *
+   * <p>Checks caller interruption even on {@link Duration#ZERO} when non-terminal; if already
+   * terminal, returns immediately without checking caller interruption.
+   *
+   * @throws NullPointerException if {@code timeout} is {@code null}
+   * @throws InterruptedException if the calling thread was interrupted before deadline expiry
+   *     (clearing the caller's interrupted status per standard Java convention)
+   * @throws IllegalArgumentException if {@code timeout} is negative
+   * @throws IllegalStateException if called outside this strand's owning scope or a descendant
+   *     scope
+   */
+  Optional<Result<T>> observeResultCancellingAfter(Duration timeout) throws InterruptedException;
+
+  /** Lifecycle state of a {@link Strand}. */
+  enum State {
+    /**
+     * Created in its owning scope and eligible to start executing (for managed execution, awaiting
+     * its first permit turn).
+     */
     READY(false),
-    /** The Strand is executing its task. */
+    /** Actively executing or awaiting/coordinating an external or pure-coordination computation. */
     RUNNING(false),
-    /** The Strand has completed successfully and has a result value. */
+    /**
+     * Early termination initiated; unwinding cleanup, forwarding upstream cancellation, or
+     * detaching pure-coordination listeners before entering its promised specialized stop state.
+     */
+    CANCELLING(false),
+    /** Completed normally with a value (which may be {@code null}). */
     SUCCEEDED(true),
     /**
-     * The Strand has completed with an exception other than the following:
-     *
-     * <ul>
-     *   <li>{@link CancellationException} (see {@link State#CANCELLED})
-     *   <li>{@link TimeoutException} (see {@link State#TIMEOUT})
-     *   <li>{@link InterruptedException} (see {@link State#INTERRUPTED})
-     * </ul>
+     * Completed with an uncaught exception from the task body, a bridged external execution, a
+     * shielded target, or a composition candidate (including user-thrown cancellation, timeout,
+     * scope-shutdown, or interruption exceptions, or an externally cancelled future).
      */
     FAILED(true),
-    /**
-     * The Strand was cancelled with {@link #cancel()} and is failed with a {@link
-     * CancellationException}.
-     */
+    /** Stopped early by explicit {@link #cancel()} or {@code Cancel and Discard} scope exit. */
     CANCELLED(true),
-    /**
-     * The Strand hit its timeout while running {@link #await(Duration)} and is failed with a {@link
-     * TimeoutException}.
-     */
-    TIMEOUT(true),
-    /**
-     * The Strand's thread was interrupted while running and is failed with an {@link
-     * InterruptedException}.
-     *
-     * <p>This is distinct from {@link #CANCELLED} in that the Strand's thread was interrupted while
-     * running its task rather than as a result of calling {@link #cancel()}.
-     */
-    INTERRUPTED(true);
+    /** Stopped early by a Strands deadline. */
+    TIMED_OUT(true),
+    /** Stopped early by owning scope shutdown or pre-interrupted before its first permit turn. */
+    SCOPE_SHUTDOWN(true);
 
-    private State(boolean isComplete) {
-      this.isComplete = isComplete;
+    private final boolean terminal;
+
+    State(boolean terminal) {
+      this.terminal = terminal;
     }
 
-    /** Whether or not this state represents a terminal state (success or failure). */
-    final boolean isComplete;
+    /** Returns {@code true} if this state is terminal (final outcome permanently fixed). */
+    public boolean isTerminal() {
+      return terminal;
+    }
   }
 }
