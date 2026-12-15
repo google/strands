@@ -17,21 +17,67 @@
 package com.google.async.strands;
 
 import static com.google.common.truth.Truth.assertThat;
+import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
+import static java.util.concurrent.TimeUnit.MILLISECONDS;
+import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.junit.Assert.assertThrows;
 
+import com.google.common.util.concurrent.Uninterruptibles;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.Objects;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ForkJoinPool;
+import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.LockSupport;
+import java.util.concurrent.locks.ReentrantLock;
+import org.jspecify.annotations.Nullable;
+import org.junit.After;
 import org.junit.Test;
+import org.junit.function.ThrowingRunnable;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
 
 @RunWith(JUnit4.class)
 public class SequentialExecutorTest {
+
+  private final List<ExecutorService> trackedPools = new ArrayList<>();
+
+  private ExecutorService newPool(int threads) {
+    ExecutorService pool =
+        Executors.newFixedThreadPool(
+            threads,
+            r -> {
+              Thread t = new Thread(r, "seq-exec-test-carrier");
+              t.setDaemon(true);
+              return t;
+            });
+    trackedPools.add(pool);
+    return pool;
+  }
+
+  @After
+  public void tearDown() throws Exception {
+    for (ExecutorService pool : trackedPools) {
+      pool.shutdownNow();
+    }
+    for (ExecutorService pool : trackedPools) {
+      assertThat(pool.awaitTermination(5, SECONDS)).isTrue();
+    }
+    trackedPools.clear();
+    assertThat(Thread.interrupted()).isFalse();
+  }
 
   @Test
   public void execute_runsTasksInFifoOrder() throws Exception {
@@ -42,14 +88,13 @@ public class SequentialExecutorTest {
 
     for (int i = 0; i < numTasks; i++) {
       int val = i;
-      executor.execute(
-          () -> {
-            executed.add(val);
-            latch.countDown();
-          });
+      executor.execute(() -> {
+        executed.add(val);
+        latch.countDown();
+      });
     }
 
-    latch.await();
+    assertThat(latch.await(5, SECONDS)).isTrue();
     for (int i = 0; i < numTasks; i++) {
       assertThat(executed.get(i)).isEqualTo(i);
     }
@@ -57,7 +102,7 @@ public class SequentialExecutorTest {
 
   @Test
   public void execute_enforcesMutualExclusionUnderHighConcurrency() throws Exception {
-    SequentialExecutor executor = new SequentialExecutor(Executors.newFixedThreadPool(8));
+    SequentialExecutor executor = new SequentialExecutor(newPool(8));
     int numTasks = 1000;
     CountDownLatch latch = new CountDownLatch(numTasks);
     int[] counter = new int[1];
@@ -65,55 +110,2670 @@ public class SequentialExecutorTest {
     AtomicBoolean isExecuting = new AtomicBoolean(false);
 
     for (int i = 0; i < numTasks; i++) {
-      executor.execute(
-          () -> {
-            if (isExecuting.getAndSet(true)) {
-              overlapDetected.set(true);
-            }
-            for (int j = 0; j < 1000; j++) {
-              counter[0]++;
-            }
-            isExecuting.set(false);
-            latch.countDown();
-          });
+      executor.execute(() -> {
+        if (isExecuting.getAndSet(true)) {
+          overlapDetected.set(true);
+        }
+        for (int j = 0; j < 1000; j++) {
+          counter[0]++;
+        }
+        isExecuting.set(false);
+        latch.countDown();
+      });
     }
 
-    latch.await();
+    assertThat(latch.await(5, SECONDS)).isTrue();
     assertThat(overlapDetected.get()).isFalse();
     assertThat(counter[0]).isEqualTo(numTasks * 1000);
   }
 
   @Test
-  public void execute_whenTaskThrowsRuntimeException_subsequentTasksContinue() throws Exception {
+  public void execute_whenTaskThrowsOrHasHostileToString_subsequentTasksContinue() {
+    List<Runnable> workers = new ArrayList<>();
+    AtomicInteger delegateSubmissions = new AtomicInteger();
+    SequentialExecutor executor =
+        new SequentialExecutor(r -> {
+          delegateSubmissions.incrementAndGet();
+          workers.add(r);
+        });
+    AtomicInteger completed = new AtomicInteger();
+    AtomicBoolean thirdRan = new AtomicBoolean(false);
+    AtomicBoolean toStringCalled = new AtomicBoolean(false);
+
+    // Hostile runnable and Throwable whose getMessage() throws Error must be isolated by
+    // logTaskException without escaping worker.run(), triggering reschedule, or aborting peers.
+    Runnable hostileTask =
+        new Runnable() {
+          @Override
+          public void run() {
+            completed.incrementAndGet();
+            Thread.currentThread().interrupt();
+            throw new AssertionError("hostile task boom") {
+              @Override
+              public String getMessage() {
+                throw new AssertionError("hostile throwable getMessage");
+              }
+            };
+          }
+
+          @Override
+          public String toString() {
+            toStringCalled.set(true);
+            throw new AssertionError("hostile runnable toString");
+          }
+        };
+    executor.execute(hostileTask);
+    executor.execute(() -> {
+      completed.incrementAndGet();
+      throw new RuntimeException("Simulated task failure");
+    });
+    executor.execute(() -> {
+      thirdRan.set(true);
+      completed.incrementAndGet();
+    });
+
+    assertThat(delegateSubmissions.get()).isEqualTo(1);
+    assertThat(workers).hasSize(1);
+    workers.remove(0).run();
+    assertThat(delegateSubmissions.get()).isEqualTo(1);
+    assertThat(completed.get()).isEqualTo(3);
+    assertThat(thirdRan.get()).isTrue();
+    assertThat(toStringCalled.get()).isFalse();
+    assertThat(Thread.currentThread().isInterrupted()).isFalse();
+  }
+
+  @Test
+  public void constructorAndExecute_rejectNullArgumentsWithParameterNames() {
+    assertNullParam("delegate", () -> new SequentialExecutor(null));
     SequentialExecutor executor = new SequentialExecutor(ForkJoinPool.commonPool());
-    CountDownLatch latch = new CountDownLatch(2);
+    assertNullParam("task", () -> executor.execute(null));
+  }
+
+  @Test
+  public void toStringAndSubmittedWorker_avoidExecutorEscapeHatchAndToStringCycles() {
+    List<Runnable> pending = new ArrayList<>();
+    Executor retainingDelegate =
+        new Executor() {
+          @Override
+          public void execute(Runnable command) {
+            pending.add(command);
+          }
+
+          @Override
+          public String toString() {
+            return "RetainingDelegate" + pending;
+          }
+        };
+    SequentialExecutor executor = new SequentialExecutor(retainingDelegate);
+    executor.execute(() -> {});
+
+    assertThat(pending).hasSize(1);
+    Runnable submitted = pending.get(0);
+    assertThat(submitted).isNotInstanceOf(Executor.class);
+    assertThat(submitted.toString()).startsWith("SequentialExecutorWorker@");
+    assertThat(executor.toString()).contains("RetainingDelegate");
+    assertThat(retainingDelegate.toString()).contains("SequentialExecutorWorker@");
+  }
+
+  @Test
+  public void tryExecuteCallbackTurn_runsFifoAndRefusesAfterTerminationWithoutDelegateSubmit()
+      throws Exception {
+    AtomicInteger delegateSubmissions = new AtomicInteger();
+    ExecutorService pool = newPool(1);
+    Executor counting =
+        r -> {
+          delegateSubmissions.incrementAndGet();
+          pool.execute(r);
+        };
+    SequentialExecutor executor = new SequentialExecutor(counting);
+    List<String> order = Collections.synchronizedList(new ArrayList<>());
+    CountDownLatch done = new CountDownLatch(1);
+    AtomicBoolean queuedTurnAccepted = new AtomicBoolean(false);
+    AtomicBoolean discardedTurnRan = new AtomicBoolean(false);
+
+    assertNullParam("turn", () -> executor.tryExecuteCallbackTurn(null));
+    assertThat(executor.tryExecuteCallbackTurn(() -> order.add("cb-1"))).isTrue();
+    assertThat(executor.tryExecuteCallbackTurn(() -> order.add("cb-2"))).isTrue();
+
+    executor.execute(() -> {
+      order.add("vt-1");
+      // Queue an unstarted callback turn, then terminate as V_last -> queued turn must be
+      // discarded without running.
+      queuedTurnAccepted.set(executor.tryExecuteCallbackTurn(() -> discardedTurnRan.set(true)));
+      executor.terminateFromLastVirtualThread(
+          () -> order.add("close"),
+          () -> {
+            order.add("postHook");
+            done.countDown();
+          });
+    });
+
+    assertThat(done.await(5, SECONDS)).isTrue();
+    assertThat(queuedTurnAccepted.get()).isTrue();
+    assertThat(discardedTurnRan.get()).isFalse();
+    assertThat(order).containsExactly("cb-1", "cb-2", "vt-1", "close", "postHook").inOrder();
+
+    int submitsBefore = delegateSubmissions.get();
+    assertNullParam("turn", () -> executor.tryExecuteCallbackTurn(null));
+    assertNullParam("task", () -> executor.execute(null));
+    assertThat(executor.tryExecuteCallbackTurn(() -> discardedTurnRan.set(true))).isFalse();
+    executor.execute(() -> discardedTurnRan.set(true));
+    assertThat(delegateSubmissions.get()).isEqualTo(submitsBefore);
+    assertThat(discardedTurnRan.get()).isFalse();
+  }
+
+  @Test
+  public void terminateFromRollback_insideCallbackTurn_defersCloseToFinallyAndDiscardsQueuedTurns()
+      throws Exception {
+    ExecutorService pool = newPool(1);
+    SequentialExecutor executor = new SequentialExecutor(pool);
+    List<String> events = Collections.synchronizedList(new ArrayList<>());
+    CountDownLatch closeFinished = new CountDownLatch(1);
+    AtomicBoolean queuedTurnAccepted = new AtomicBoolean(false);
+    AtomicBoolean queuedTurnRan = new AtomicBoolean(false);
+    AtomicReference<@Nullable Thread> turnThread = new AtomicReference<>();
+    AtomicReference<@Nullable Thread> closeThread = new AtomicReference<>();
+
+    assertThat(
+            executor.tryExecuteCallbackTurn(() -> {
+              turnThread.set(Thread.currentThread());
+              events.add("turn-start");
+              queuedTurnAccepted.set(
+                  executor.tryExecuteCallbackTurn(() -> queuedTurnRan.set(true)));
+              executor.terminateFromRollback(() -> {
+                closeThread.set(Thread.currentThread());
+                events.add("deferred-close");
+                closeFinished.countDown();
+              });
+              events.add("turn-end");
+            }))
+        .isTrue();
+
+    assertThat(closeFinished.await(5, SECONDS)).isTrue();
+    pool.shutdown();
+    assertThat(pool.awaitTermination(5, SECONDS)).isTrue();
+    assertThat(queuedTurnAccepted.get()).isTrue();
+    assertThat(events).containsExactly("turn-start", "turn-end", "deferred-close").inOrder();
+    assertThat(closeThread.get()).isSameInstanceAs(turnThread.get());
+    assertThat(queuedTurnRan.get()).isFalse();
+    assertThat(executor.tryExecuteCallbackTurn(() -> {})).isFalse();
+  }
+
+  @Test
+  public void
+      terminateFromRollback_fromExternalThreadWhileWorkerRunning_handsOffCloseWithoutBlocking()
+          throws Exception {
+    AtomicInteger delegateSubmissions = new AtomicInteger();
+    ExecutorService pool = newPool(1);
+    Executor counting =
+        r -> {
+          delegateSubmissions.incrementAndGet();
+          pool.execute(r);
+        };
+    SequentialExecutor executor = new SequentialExecutor(counting);
+    CountDownLatch workerEntered = new CountDownLatch(1);
+    CountDownLatch releaseWorker = new CountDownLatch(1);
+    CountDownLatch closeRan = new CountDownLatch(1);
+    AtomicBoolean workerExited = new AtomicBoolean(false);
+    AtomicBoolean sawWorkerExitedDuringClose = new AtomicBoolean(false);
+    AtomicBoolean queuedTurnRan = new AtomicBoolean(false);
+    AtomicReference<@Nullable Thread> workerThread = new AtomicReference<>();
+    AtomicReference<@Nullable Thread> closeThread = new AtomicReference<>();
+
+    try {
+      executor.execute(() -> {
+        workerThread.set(Thread.currentThread());
+        workerEntered.countDown();
+        try {
+          var _ = releaseWorker.await(5, SECONDS);
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+        } finally {
+          workerExited.set(true);
+        }
+      });
+      assertThat(workerEntered.await(5, SECONDS)).isTrue();
+      assertThat(executor.tryExecuteCallbackTurn(() -> queuedTurnRan.set(true))).isTrue();
+
+      int submitsBeforeRollback = delegateSubmissions.get();
+      // External rollback must hand off close to the active worker without blocking the caller
+      // (preventing cross-tree AB-BA deadlocks when another tree's permit holder rolls back).
+      executor.terminateFromRollback(() -> {
+        closeThread.set(Thread.currentThread());
+        sawWorkerExitedDuringClose.set(workerExited.get());
+        closeRan.countDown();
+      });
+      assertThat(closeRan.getCount()).isEqualTo(1);
+
+      releaseWorker.countDown();
+      assertThat(closeRan.await(5, SECONDS)).isTrue();
+      pool.shutdown();
+      assertThat(pool.awaitTermination(5, SECONDS)).isTrue();
+      assertThat(sawWorkerExitedDuringClose.get()).isTrue();
+      assertThat(closeThread.get()).isSameInstanceAs(workerThread.get());
+      assertThat(queuedTurnRan.get()).isFalse();
+      assertThat(executor.tryExecuteCallbackTurn(() -> {})).isFalse();
+      // Rollback must never submit a close barrier to delegate.
+      assertThat(delegateSubmissions.get()).isEqualTo(submitsBeforeRollback);
+    } finally {
+      releaseWorker.countDown();
+    }
+  }
+
+  @Test
+  public void reschedule_whenDelegateThrows_resetsIdleAndAttachesSuppressed() {
+    AtomicInteger executeCalls = new AtomicInteger();
+    RejectedExecutionException rescheduleBoom = new RejectedExecutionException("reschedule full");
+    RuntimeException callbackBoom = new RuntimeException("callback boom");
+
+    Executor flakeyDelegate =
+        r -> {
+          int call = executeCalls.incrementAndGet();
+          if (call == 2) {
+            throw rescheduleBoom;
+          }
+          r.run();
+        };
+
+    SequentialExecutor executor = new SequentialExecutor(flakeyDelegate);
+    AtomicBoolean secondTurnRan = new AtomicBoolean(false);
+    AtomicBoolean thirdTurnRan = new AtomicBoolean(false);
+
+    RuntimeException thrown =
+        assertThrows(
+            RuntimeException.class,
+            () ->
+                executor.tryExecuteCallbackTurn(() -> {
+                  assertThat(executor.tryExecuteCallbackTurn(() -> secondTurnRan.set(true)))
+                      .isTrue();
+                  throw callbackBoom;
+                }));
+
+    assertThat(thrown).isSameInstanceAs(callbackBoom);
+    assertThat(callbackBoom.getSuppressed()).asList().containsExactly(rescheduleBoom);
+    assertThat(secondTurnRan.get()).isFalse();
+
+    assertThat(executor.tryExecuteCallbackTurn(() -> thirdTurnRan.set(true))).isTrue();
+    assertThat(secondTurnRan.get()).isTrue();
+    assertThat(thirdTurnRan.get()).isTrue();
+  }
+
+  @Test
+  public void terminate_withInlineDirectExecutor_doesNotDeadlockOnSelfSubmission() {
+    SequentialExecutor executor = new SequentialExecutor(directExecutor());
+    AtomicBoolean closeRan = new AtomicBoolean(false);
+    AtomicBoolean hookRan = new AtomicBoolean(false);
+
+    executor.execute(() ->
+        executor.terminateFromLastVirtualThread(() -> closeRan.set(true), () -> hookRan.set(true)));
+
+    assertThat(closeRan.get()).isTrue();
+    assertThat(hookRan.get()).isTrue();
+  }
+
+  @Test
+  public void gateContention_virtualThreadsAndExternalSubmitters_preserveCoreInvariants()
+      throws Exception {
+    ExecutorService carriers = newPool(2);
+    ExecutorService externalCallers = newPool(4);
+    for (int round = 0; round < 50; round++) {
+      AtomicInteger activePermitHolders = new AtomicInteger();
+      AtomicBoolean overlapDetected = new AtomicBoolean(false);
+      AtomicBoolean closeStarted = new AtomicBoolean(false);
+      AtomicBoolean turnAfterClose = new AtomicBoolean(false);
+      AtomicInteger closeRuns = new AtomicInteger();
+      AtomicInteger postHookRuns = new AtomicInteger();
+      AtomicBoolean submitAfterClose = new AtomicBoolean(false);
+      AtomicBoolean sawRefusal = new AtomicBoolean(false);
+      AtomicBoolean stopExternalCallers = new AtomicBoolean(false);
+      AtomicReference<@Nullable Throwable> vtError = new AtomicReference<>();
+
+      Executor checkingDelegate =
+          r -> {
+            if (closeStarted.get()) {
+              submitAfterClose.set(true);
+            }
+            carriers.execute(() -> {
+              try {
+                r.run();
+              } catch (IllegalStateException expectedCallbackThrow) {
+                if (!Objects.equals(expectedCallbackThrow.getMessage(), "synthetic-cb-throw")
+                    || expectedCallbackThrow.getSuppressed().length != 0) {
+                  vtError.compareAndSet(null, expectedCallbackThrow);
+                }
+              } catch (Throwable t) {
+                vtError.compareAndSet(null, t);
+              }
+            });
+          };
+
+      SequentialExecutor executor = new SequentialExecutor(checkingDelegate);
+      ThreadFactory vtFactory = VirtualThreadSupport.taskThreadFactory(executor);
+      CountDownLatch startRace = new CountDownLatch(1);
+      CountDownLatch nearTermination = new CountDownLatch(1);
+      CountDownLatch postHookDone = new CountDownLatch(1);
+      AtomicInteger remainingVts = new AtomicInteger(4);
+      List<Future<?>> externalTasks = new ArrayList<>(4);
+      List<Thread> vts = new ArrayList<>(4);
+      boolean registerPeerPostHook = (round % 2 == 0);
+
+      try {
+        for (int t = 0; t < 4; t++) {
+          int callerIdx = t;
+          boolean overlapTermination = (callerIdx >= 2);
+          externalTasks.add(
+              externalCallers.submit(
+                  () ->
+                      runCapturing(
+                          vtError,
+                          () -> {
+                            assertThat(
+                                    (overlapTermination ? nearTermination : startRace)
+                                        .await(5, SECONDS))
+                                .isTrue();
+                            long startNanos = System.nanoTime();
+                            for (int k = 0;
+                                !stopExternalCallers.get()
+                                    && !Thread.currentThread().isInterrupted()
+                                    && (overlapTermination
+                                        ? (System.nanoTime() - startNanos) < SECONDS.toNanos(5)
+                                        : k < 60);
+                                k++) {
+                              boolean shouldThrow = (callerIdx == 0 && (k % 15 == 0));
+                              boolean accepted =
+                                  executor.tryExecuteCallbackTurn(() -> {
+                                    if (activePermitHolders.incrementAndGet() != 1) {
+                                      overlapDetected.set(true);
+                                    }
+                                    try {
+                                      if (closeStarted.get()) {
+                                        turnAfterClose.set(true);
+                                      }
+                                      if (shouldThrow) {
+                                        throw new IllegalStateException("synthetic-cb-throw");
+                                      }
+                                    } finally {
+                                      activePermitHolders.decrementAndGet();
+                                    }
+                                  });
+                              if (!accepted) {
+                                sawRefusal.set(true);
+                                return;
+                              }
+                              if (overlapTermination) {
+                                LockSupport.parkNanos(50_000L);
+                              } else if ((k & 7) == 7) {
+                                Thread.onSpinWait();
+                              }
+                            }
+                          })));
+        }
+
+        for (int v = 0; v < 4; v++) {
+          int vtIdx = v;
+          Thread vt =
+              vtFactory.newThread(
+                  () ->
+                      runCapturing(
+                          vtError,
+                          () -> {
+                            startRace.countDown();
+                            for (int i = 0; i < 12; i++) {
+                              if (activePermitHolders.incrementAndGet() != 1) {
+                                overlapDetected.set(true);
+                              }
+                              if (closeStarted.get()) {
+                                turnAfterClose.set(true);
+                              }
+                              activePermitHolders.decrementAndGet();
+                              LockSupport.parkNanos(1);
+                            }
+                            if (remainingVts.decrementAndGet() == 0) {
+                              nearTermination.countDown();
+                              LockSupport.parkNanos(1);
+                              executor.terminateFromLastVirtualThread(
+                                  () -> {
+                                    if (activePermitHolders.incrementAndGet() != 1) {
+                                      overlapDetected.set(true);
+                                    }
+                                    closeStarted.set(true);
+                                    closeRuns.incrementAndGet();
+                                    activePermitHolders.decrementAndGet();
+                                  },
+                                  () -> {
+                                    postHookRuns.incrementAndGet();
+                                    postHookDone.countDown();
+                                  });
+                            } else if (vtIdx == 1 && registerPeerPostHook) {
+                              executor.runAfterCurrentVirtualThread(() -> {});
+                            }
+                          }));
+          vts.add(vt);
+          vt.start();
+        }
+
+        awaitLatch(postHookDone, vtError);
+        for (Thread vt : vts) {
+          assertThat(vt.join(Duration.ofSeconds(5))).isTrue();
+        }
+        for (Future<?> f : externalTasks) {
+          var _ = f.get(5, SECONDS);
+        }
+      } finally {
+        stopExternalCallers.set(true);
+        startRace.countDown();
+        nearTermination.countDown();
+      }
+      rethrowIfPresent(vtError);
+      assertThat(overlapDetected.get()).isFalse();
+      assertThat(turnAfterClose.get()).isFalse();
+      assertThat(closeRuns.get()).isEqualTo(1);
+      assertThat(postHookRuns.get()).isEqualTo(1);
+      assertThat(submitAfterClose.get()).isFalse();
+      assertThat(sawRefusal.get()).isTrue();
+      assertThat(executor.tryExecuteCallbackTurn(() -> {})).isFalse();
+    }
+  }
+
+  @Test
+  public void terminateFromRollback_offWorkerDrainsSubmitterClearsQueuePreservesInterruptAndThrows()
+      throws Exception {
+    CountDownLatch delegateEntered = new CountDownLatch(1);
+    CountDownLatch releaseDelegate = new CountDownLatch(1);
+    AtomicBoolean submitExited = new AtomicBoolean(false);
+    AtomicBoolean closeRan = new AtomicBoolean(false);
+    AtomicBoolean closeSawSubmitExited = new AtomicBoolean(false);
+    AtomicBoolean queuedTaskRan = new AtomicBoolean(false);
+    AtomicBoolean interruptPreserved = new AtomicBoolean(false);
+    AtomicInteger delegateCalls = new AtomicInteger();
+    AtomicReference<@Nullable Runnable> capturedWorker = new AtomicReference<>();
+    CountDownLatch rollbackStarted = new CountDownLatch(1);
+    CountDownLatch rollbackDone = new CountDownLatch(1);
+    AtomicReference<@Nullable Throwable> workerError = new AtomicReference<>();
+
+    SequentialExecutor executor =
+        new SequentialExecutor(r -> {
+          delegateCalls.incrementAndGet();
+          capturedWorker.set(r);
+          delegateEntered.countDown();
+          try {
+            assertThat(releaseDelegate.await(5, SECONDS)).isTrue();
+          } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            workerError.compareAndSet(null, e);
+          } finally {
+            submitExited.set(true);
+          }
+        });
+
+    Thread submitter =
+        startDaemon(workerError, () -> executor.execute(() -> queuedTaskRan.set(true)));
+    Thread external = null;
+    try {
+      awaitLatch(delegateEntered, workerError);
+      external =
+          startDaemon(
+              workerError,
+              () -> {
+                rollbackStarted.countDown();
+                Thread.currentThread().interrupt();
+                try {
+                  executor.terminateFromRollback(() -> {
+                    closeSawSubmitExited.set(submitExited.get());
+                    closeRan.set(true);
+                  });
+                  interruptPreserved.set(Thread.currentThread().isInterrupted());
+                } finally {
+                  var _ = Thread.interrupted();
+                  rollbackDone.countDown();
+                }
+              });
+
+      awaitLatch(rollbackStarted, workerError);
+      awaitWaitingThread(external, workerError);
+      assertThat(closeRan.get()).isFalse();
+      assertThat(submitExited.get()).isFalse();
+      assertThat(rollbackDone.getCount()).isEqualTo(1);
+      releaseDelegate.countDown();
+      awaitLatch(rollbackDone, workerError);
+    } finally {
+      releaseDelegate.countDown();
+      joinQuietly(submitter);
+      if (external != null) {
+        joinQuietly(external);
+      }
+    }
+    assertTerminated(submitter);
+    assertTerminated(external);
+    rethrowIfPresent(workerError);
+    assertThat(closeRan.get()).isTrue();
+    assertThat(closeSawSubmitExited.get()).isTrue();
+    assertThat(interruptPreserved.get()).isTrue();
+    Runnable staleWorker = capturedWorker.get();
+    assertThat(staleWorker).isNotNull();
+    staleWorker.run();
+    assertThat(queuedTaskRan.get()).isFalse();
+    assertThat(executor.tryExecuteCallbackTurn(() -> {})).isFalse();
+    assertThat(delegateCalls.get()).isEqualTo(1);
+
+    // Inline attachmentClose exception propagates directly while preserving caller interrupt.
+    SequentialExecutor throwingRollbackExec = new SequentialExecutor(Runnable::run);
+    RuntimeException closeBoom = new RuntimeException("inline-rollback-boom");
+    Thread.currentThread().interrupt();
+    try {
+      RuntimeException thrown =
+          assertThrows(
+              RuntimeException.class,
+              () ->
+                  throwingRollbackExec.terminateFromRollback(() -> {
+                    throw closeBoom;
+                  }));
+      assertThat(thrown).isSameInstanceAs(closeBoom);
+      assertThat(Thread.currentThread().isInterrupted()).isTrue();
+    } finally {
+      var _ = Thread.interrupted();
+    }
+  }
+
+  @Test
+  public void carrierInterruptScrubbing_coversEntryClosedTurnsDeferredClosePostHookAndReturn()
+      throws Exception {
+    // 1. Pre-interrupted carrier on active worker entry and closed-on-entry both scrub interrupt.
+    List<Runnable> activeWorkers = new ArrayList<>();
+    SequentialExecutor preIntActive = new SequentialExecutor(activeWorkers::add);
+    AtomicBoolean turnSawInterrupt = new AtomicBoolean(true);
+    preIntActive.execute(() -> turnSawInterrupt.set(Thread.currentThread().isInterrupted()));
+    Thread.currentThread().interrupt();
+    try {
+      activeWorkers.remove(0).run();
+      assertThat(turnSawInterrupt.get()).isFalse();
+      assertThat(Thread.currentThread().isInterrupted()).isFalse();
+    } finally {
+      var _ = Thread.interrupted();
+    }
+
+    List<Runnable> closedWorkers = new ArrayList<>();
+    AtomicBoolean closedFlag = new AtomicBoolean(false);
+    SequentialExecutor preIntClosed = new SequentialExecutor(closedWorkers::add);
+    preIntClosed.setTreeClosingCheck(closedFlag::get);
+    preIntClosed.execute(() -> {});
+    closedFlag.set(true);
+    Thread.currentThread().interrupt();
+    try {
+      closedWorkers.remove(0).run();
+      assertThat(Thread.currentThread().isInterrupted()).isFalse();
+    } finally {
+      var _ = Thread.interrupted();
+    }
+
+    // Stale worker finding an empty queue (entry == null) also scrubs a pre-interrupted carrier.
+    List<Runnable> emptyQueueWorkers = new ArrayList<>();
+    SequentialExecutor preIntEmpty = new SequentialExecutor(emptyQueueWorkers::add);
+    preIntEmpty.execute(() -> {});
+    Runnable drainedWorker = emptyQueueWorkers.remove(0);
+    drainedWorker.run();
+    Thread.currentThread().interrupt();
+    try {
+      drainedWorker.run();
+      assertThat(Thread.currentThread().isInterrupted()).isFalse();
+    } finally {
+      var _ = Thread.interrupted();
+    }
+
+    // 2. Normal turn interrupt does not leak to next turn or returned carrier; throwing callback
+    // turn scrubs carrier interrupt before rethrowing.
+    AtomicBoolean carrierInterruptedAfterNormalRun = new AtomicBoolean(true);
+    AtomicBoolean carrierInterruptedAfterThrowRun = new AtomicBoolean(true);
+    AtomicBoolean secondTurnAccepted = new AtomicBoolean(false);
+    AtomicBoolean secondTurnSawInterrupt = new AtomicBoolean(true);
+    CountDownLatch normalDone = new CountDownLatch(1);
+    CountDownLatch throwDone = new CountDownLatch(1);
+    AtomicReference<@Nullable Throwable> callbackFailure = new AtomicReference<>();
+
+    ExecutorService pool = newPool(1);
+    AtomicInteger delegateSubmissions = new AtomicInteger();
+    Executor inspectingDelegate =
+        r -> {
+          delegateSubmissions.incrementAndGet();
+          pool.execute(() -> {
+            try {
+              r.run();
+              carrierInterruptedAfterNormalRun.set(Thread.currentThread().isInterrupted());
+              normalDone.countDown();
+            } catch (Throwable t) {
+              callbackFailure.set(t);
+              carrierInterruptedAfterThrowRun.set(Thread.currentThread().isInterrupted());
+              throwDone.countDown();
+            } finally {
+              var _ = Thread.interrupted();
+            }
+          });
+        };
+    SequentialExecutor executor = new SequentialExecutor(inspectingDelegate);
+
+    executor.execute(() -> {
+      Thread.currentThread().interrupt();
+      secondTurnAccepted.set(
+          executor.tryExecuteCallbackTurn(
+              () -> secondTurnSawInterrupt.set(Thread.currentThread().isInterrupted())));
+    });
+    assertThat(normalDone.await(5, SECONDS)).isTrue();
+    assertThat(secondTurnAccepted.get()).isTrue();
+    assertThat(secondTurnSawInterrupt.get()).isFalse();
+    assertThat(carrierInterruptedAfterNormalRun.get()).isFalse();
+
+    RuntimeException boom = new RuntimeException("interrupt-and-throw");
+    assertThat(
+            executor.tryExecuteCallbackTurn(() -> {
+              Thread.currentThread().interrupt();
+              throw boom;
+            }))
+        .isTrue();
+    assertThat(throwDone.await(5, SECONDS)).isTrue();
+    assertThat(callbackFailure.get()).isSameInstanceAs(boom);
+    assertThat(carrierInterruptedAfterThrowRun.get()).isFalse();
+    // Throwing CallbackTurn on an empty queue must not spuriously reschedule a worker.
+    assertThat(delegateSubmissions.get()).isEqualTo(2);
+
+    // 3. Interrupt inside deferredAttachmentClose is scrubbed before postHook and before returning
+    // carrier; interrupt inside postHook is scrubbed before returning carrier.
+    List<Runnable> termWorkers = new ArrayList<>();
+    SequentialExecutor termExec = new SequentialExecutor(termWorkers::add);
+    AtomicBoolean postHookSawInterrupt = new AtomicBoolean(true);
+    termExec.execute(() ->
+        termExec.terminateFromLastVirtualThread(
+            () -> Thread.currentThread().interrupt(),
+            () -> {
+              postHookSawInterrupt.set(Thread.currentThread().isInterrupted());
+              Thread.currentThread().interrupt();
+            }));
+    try {
+      termWorkers.remove(0).run();
+      assertThat(postHookSawInterrupt.get()).isFalse();
+      assertThat(Thread.currentThread().isInterrupted()).isFalse();
+    } finally {
+      var _ = Thread.interrupted();
+    }
+  }
+
+  @Test
+  public void setTreeClosingCheck_refusesCallbackTurnsImmediatelyAndRejectsDuplicateRegistration() {
+    AtomicInteger delegateCalls = new AtomicInteger();
+    AtomicBoolean closing = new AtomicBoolean(false);
+    SequentialExecutor executor =
+        new SequentialExecutor(r -> {
+          delegateCalls.incrementAndGet();
+          r.run();
+        });
+    assertNullParam("check", () -> executor.setTreeClosingCheck(null));
+    executor.setTreeClosingCheck(closing::get);
+    IllegalStateException duplicate =
+        assertThrows(IllegalStateException.class, () -> executor.setTreeClosingCheck(closing::get));
+    assertThat(duplicate).hasMessageThat().contains("treeClosingCheck already set");
+
+    AtomicInteger ran = new AtomicInteger();
+    assertThat(executor.tryExecuteCallbackTurn(ran::incrementAndGet)).isTrue();
+    assertThat(ran.get()).isEqualTo(1);
+    assertThat(delegateCalls.get()).isEqualTo(1);
+
+    closing.set(true);
+    assertNullParam("task", () -> executor.execute(null));
+    assertThat(executor.tryExecuteCallbackTurn(ran::incrementAndGet)).isFalse();
+    executor.execute(ran::incrementAndGet);
+    assertThat(ran.get()).isEqualTo(1);
+    assertThat(delegateCalls.get()).isEqualTo(1);
+  }
+
+  @Test
+  public void runAfterCurrentVirtualThread_releasesPermitReschedulesPeerAndRunsHookExactlyOnce()
+      throws Exception {
+    AtomicInteger delegateSubmissions = new AtomicInteger();
+    AtomicInteger hookRuns = new AtomicInteger();
+    ExecutorService carriers = newPool(2);
+    Executor countingDelegate =
+        r -> {
+          delegateSubmissions.incrementAndGet();
+          carriers.execute(r);
+        };
+    SequentialExecutor executor = new SequentialExecutor(countingDelegate);
+    CountDownLatch hookEntered = new CountDownLatch(1);
+    CountDownLatch peerRan = new CountDownLatch(1);
+    CountDownLatch hookDone = new CountDownLatch(1);
+    CountDownLatch followUpDone = new CountDownLatch(1);
+    AtomicBoolean peerSawHookActive = new AtomicBoolean(false);
+    AtomicBoolean peerCompletedBeforeHookReturned = new AtomicBoolean(false);
+
+    try {
+      executor.execute(() -> {
+        // Peer awaits hookEntered while hook awaits peerRan: only succeeds if the permit is
+        // released and peer is rescheduled onto a second carrier BEFORE the hook runs.
+        executor.execute(() -> {
+          try {
+            peerSawHookActive.set(hookEntered.await(5, SECONDS));
+          } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+          } finally {
+            peerRan.countDown();
+          }
+        });
+        executor.runAfterCurrentVirtualThread(() -> {
+          hookRuns.incrementAndGet();
+          hookEntered.countDown();
+          try {
+            peerCompletedBeforeHookReturned.set(peerRan.await(5, SECONDS));
+          } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+          } finally {
+            hookDone.countDown();
+          }
+        });
+      });
+
+      assertThat(hookDone.await(5, SECONDS)).isTrue();
+      assertThat(delegateSubmissions.get()).isEqualTo(2);
+      assertThat(peerSawHookActive.get()).isTrue();
+      assertThat(peerCompletedBeforeHookReturned.get()).isTrue();
+
+      // Run a follow-up turn to prove postContinuationHook was cleared to null and does not
+      // re-fire on subsequent turns.
+      executor.execute(followUpDone::countDown);
+      assertThat(followUpDone.await(5, SECONDS)).isTrue();
+      assertThat(hookRuns.get()).isEqualTo(1);
+    } finally {
+      hookEntered.countDown();
+      peerRan.countDown();
+    }
+
+    // Real mounted virtual thread: hook runs on the carrier platform thread, not the exiting VT.
+    SequentialExecutor vtExec = new SequentialExecutor(newPool(1));
+    ThreadFactory vtFactory = VirtualThreadSupport.taskThreadFactory(vtExec);
+    CountDownLatch vtHookDone = new CountDownLatch(1);
+    AtomicBoolean hookRanOnVirtualThread = new AtomicBoolean(true);
+    AtomicReference<@Nullable Throwable> vtError = new AtomicReference<>();
+    Thread vt =
+        vtFactory.newThread(
+            () ->
+                runCapturing(
+                    vtError,
+                    () ->
+                        vtExec.runAfterCurrentVirtualThread(() -> {
+                          hookRanOnVirtualThread.set(Thread.currentThread().isVirtual());
+                          vtHookDone.countDown();
+                        })));
+    vt.start();
+    awaitLatch(vtHookDone, vtError);
+    assertThat(vt.join(Duration.ofSeconds(5))).isTrue();
+    rethrowIfPresent(vtError);
+    assertThat(hookRanOnVirtualThread.get()).isFalse();
+  }
+
+  @Test
+  public void runAfterCurrentVirtualThread_rescheduleRejectionStillRunsHookAndScrubsInterrupts() {
+    AtomicInteger delegateCalls = new AtomicInteger();
+    AtomicBoolean rescheduleSawInterrupt = new AtomicBoolean(true);
+    AtomicBoolean hookSawInterrupt = new AtomicBoolean(true);
+    AtomicInteger hookRuns = new AtomicInteger();
+    AtomicBoolean peerRan = new AtomicBoolean(false);
+    AtomicBoolean followUpRan = new AtomicBoolean(false);
+    RejectedExecutionException rescheduleRejection =
+        new RejectedExecutionException("reschedule-rejected");
+
+    Executor delegate =
+        r -> {
+          int call = delegateCalls.incrementAndGet();
+          if (call == 2) {
+            rescheduleSawInterrupt.set(Thread.currentThread().isInterrupted());
+            Thread.currentThread().interrupt();
+            throw rescheduleRejection;
+          }
+          r.run();
+        };
+
+    SequentialExecutor executor = new SequentialExecutor(delegate);
+    RejectedExecutionException thrown =
+        assertThrows(
+            RejectedExecutionException.class,
+            () ->
+                executor.execute(() -> {
+                  Thread.currentThread().interrupt();
+                  executor.execute(() -> peerRan.set(true));
+                  executor.runAfterCurrentVirtualThread(() -> {
+                    hookSawInterrupt.set(Thread.currentThread().isInterrupted());
+                    hookRuns.incrementAndGet();
+                    Thread.currentThread().interrupt();
+                  });
+                }));
+
+    assertThat(thrown).isSameInstanceAs(rescheduleRejection);
+    assertThat(thrown.getSuppressed()).isEmpty();
+    assertThat(rescheduleSawInterrupt.get()).isFalse();
+    assertThat(hookSawInterrupt.get()).isFalse();
+    assertThat(hookRuns.get()).isEqualTo(1);
+    assertThat(Thread.currentThread().isInterrupted()).isFalse();
+    assertThat(peerRan.get()).isFalse();
+
+    // Idle state was reset, so a subsequent turn drains the still-queued peer as well.
+    executor.execute(() -> followUpRan.set(true));
+    assertThat(peerRan.get()).isTrue();
+    assertThat(followUpRan.get()).isTrue();
+    assertThat(hookRuns.get()).isEqualTo(1);
+  }
+
+  @Test
+  public void
+      postContinuationHook_duplicateRegistrationDuringMountedTurn_throwsIllegalStateException() {
+    // Registering a second post-continuation hook during the same mounted turn fails fast without
+    // clobbering the first hook, clearing queued peers, or prematurely terminating the executor.
+    SequentialExecutor singleHookExec = new SequentialExecutor(Runnable::run);
+    AtomicInteger firstHookRuns = new AtomicInteger();
+    AtomicInteger duplicateCalls = new AtomicInteger();
+    AtomicBoolean queuedPeerRan = new AtomicBoolean(false);
+    AtomicBoolean afterSingleHookRan = new AtomicBoolean(false);
+    assertThat(
+            singleHookExec.tryExecuteCallbackTurn(() -> {
+              singleHookExec.runAfterCurrentVirtualThread(firstHookRuns::incrementAndGet);
+              singleHookExec.execute(() -> queuedPeerRan.set(true));
+              IllegalStateException dupHookEx =
+                  assertThrows(
+                      IllegalStateException.class,
+                      () ->
+                          singleHookExec.runAfterCurrentVirtualThread(
+                              duplicateCalls::incrementAndGet));
+              assertThat(dupHookEx)
+                  .hasMessageThat()
+                  .contains("postContinuationHook already registered");
+              IllegalStateException dupTermEx =
+                  assertThrows(
+                      IllegalStateException.class,
+                      () ->
+                          singleHookExec.terminateFromLastVirtualThread(
+                              duplicateCalls::incrementAndGet, duplicateCalls::incrementAndGet));
+              assertThat(dupTermEx)
+                  .hasMessageThat()
+                  .contains("postContinuationHook already registered");
+            }))
+        .isTrue();
+    assertThat(firstHookRuns.get()).isEqualTo(1);
+    assertThat(duplicateCalls.get()).isEqualTo(0);
+    assertThat(queuedPeerRan.get()).isTrue();
+    singleHookExec.execute(() -> afterSingleHookRan.set(true));
+    assertThat(afterSingleHookRan.get()).isTrue();
+  }
+
+  @Test
+  public void
+      inFlightSubmitters_drainBarrierWaitsForConcurrentDelegateExecuteBeforeCloseAndPostHook()
+          throws Exception {
+    AtomicBoolean call1Exited = new AtomicBoolean(false);
+    AtomicBoolean sawSubmitExitedInClose = new AtomicBoolean(false);
+    AtomicBoolean closeSawInterrupt = new AtomicBoolean(true);
+    AtomicBoolean sawSubmitExitedInPostHook = new AtomicBoolean(false);
+    CountDownLatch call1EnteredDelegate = new CountDownLatch(1);
+    CountDownLatch releaseCall1 = new CountDownLatch(1);
+    CountDownLatch postHookDone = new CountDownLatch(1);
+    CountDownLatch firstWorkerEntered = new CountDownLatch(1);
+    CountDownLatch startTerminate = new CountDownLatch(1);
+    AtomicReference<@Nullable Thread> carrierThread = new AtomicReference<>();
+    AtomicReference<@Nullable Throwable> workerError = new AtomicReference<>();
+
+    ExecutorService carriers = newPool(2);
+    Executor blockingFirstDelegate =
+        r -> {
+          carriers.execute(r);
+          call1EnteredDelegate.countDown();
+          try {
+            assertThat(releaseCall1.await(5, SECONDS)).isTrue();
+          } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            workerError.compareAndSet(null, e);
+          } finally {
+            call1Exited.set(true);
+          }
+        };
+    SequentialExecutor exec = new SequentialExecutor(blockingFirstDelegate);
+    Thread submitter =
+        startDaemon(
+            workerError,
+            () ->
+                exec.execute(
+                    () ->
+                        runCapturing(
+                            workerError,
+                            () -> {
+                              carrierThread.set(Thread.currentThread());
+                              firstWorkerEntered.countDown();
+                              assertThat(startTerminate.await(5, SECONDS)).isTrue();
+                              exec.terminateFromLastVirtualThread(
+                                  () -> {
+                                    closeSawInterrupt.set(Thread.currentThread().isInterrupted());
+                                    sawSubmitExitedInClose.set(call1Exited.get());
+                                  },
+                                  () -> {
+                                    sawSubmitExitedInPostHook.set(call1Exited.get());
+                                    postHookDone.countDown();
+                                  });
+                            })));
+
+    try {
+      awaitLatch(firstWorkerEntered, workerError);
+      awaitLatch(call1EnteredDelegate, workerError);
+      startTerminate.countDown();
+
+      // Deterministically verify carrier parks in awaitDrainUninterruptibly before releasing call1.
+      Thread carrier = carrierThread.get();
+      assertThat(carrier).isNotNull();
+      awaitWaitingThread(carrier, workerError);
+      // Interrupt the carrier while parked in awaitDrainUninterruptibly so its finally restores
+      // the interrupt bit; drainQueue must scrub it before invoking deferredClose.
+      carrier.interrupt();
+      long interruptStartNanos = System.nanoTime();
+      while (carrier.isAlive()
+          && (carrier.isInterrupted() || carrier.getState() != Thread.State.WAITING)
+          && (System.nanoTime() - interruptStartNanos) < SECONDS.toNanos(5)) {
+        LockSupport.parkNanos(100_000L);
+      }
+      if (carrier.isInterrupted() || carrier.getState() != Thread.State.WAITING) {
+        rethrowIfPresent(workerError);
+      }
+      assertThat(carrier.isInterrupted()).isFalse();
+      assertThat(carrier.getState()).isEqualTo(Thread.State.WAITING);
+      assertThat(call1Exited.get()).isFalse();
+      assertThat(postHookDone.getCount()).isEqualTo(1);
+
+      releaseCall1.countDown();
+      awaitLatch(postHookDone, workerError);
+    } finally {
+      startTerminate.countDown();
+      releaseCall1.countDown();
+      joinQuietly(submitter);
+    }
+    assertTerminated(submitter);
+    rethrowIfPresent(workerError);
+    assertThat(closeSawInterrupt.get()).isFalse();
+    assertThat(sawSubmitExitedInClose.get()).isTrue();
+    assertThat(sawSubmitExitedInPostHook.get()).isTrue();
+  }
+
+  @Test
+  public void asyncCallbackThrow_propagatesToDelegateWhileQueuedTurnStillRuns() throws Exception {
+    RuntimeException boom = new RuntimeException("async-cb-boom");
+    AtomicReference<@Nullable Throwable> delegateCaught = new AtomicReference<>();
+    CountDownLatch secondTurnRan = new CountDownLatch(1);
+    CountDownLatch exceptionObserved = new CountDownLatch(1);
+    AtomicBoolean secondTurnAccepted = new AtomicBoolean(false);
+    ExecutorService pool = newPool(1);
+    Executor catchingDelegate =
+        r ->
+            pool.execute(() -> {
+              try {
+                r.run();
+              } catch (Throwable t) {
+                delegateCaught.set(t);
+                exceptionObserved.countDown();
+              }
+            });
+    SequentialExecutor executor = new SequentialExecutor(catchingDelegate);
+    assertThat(
+            executor.tryExecuteCallbackTurn(() -> {
+              secondTurnAccepted.set(executor.tryExecuteCallbackTurn(secondTurnRan::countDown));
+              throw boom;
+            }))
+        .isTrue();
+
+    assertThat(exceptionObserved.await(5, SECONDS)).isTrue();
+    assertThat(secondTurnRan.await(5, SECONDS)).isTrue();
+    assertThat(secondTurnAccepted.get()).isTrue();
+    assertThat(delegateCaught.get()).isSameInstanceAs(boom);
+  }
+
+  @Test
+  public void inlineCallbackThrow_withAsyncReschedule_preservesMutualExclusion() throws Exception {
+    AtomicInteger delegateCalls = new AtomicInteger();
+    CountDownLatch allowAsyncWorker = new CountDownLatch(1);
+    CountDownLatch asyncWorkerEntered = new CountDownLatch(1);
+    CountDownLatch cb3Done = new CountDownLatch(1);
+    AtomicBoolean overlapDetected = new AtomicBoolean(false);
+    AtomicBoolean active = new AtomicBoolean(false);
+    List<String> order = Collections.synchronizedList(new ArrayList<>());
+    RuntimeException boom = new RuntimeException("inline-boom");
+
+    ExecutorService asyncPool = newPool(2);
+    AtomicReference<@Nullable Throwable> asyncWorkerError = new AtomicReference<>();
+    Executor hybridDelegate =
+        r -> {
+          int call = delegateCalls.incrementAndGet();
+          if (call == 1) {
+            r.run();
+          } else {
+            asyncPool.execute(
+                () ->
+                    runCapturing(
+                        asyncWorkerError,
+                        () -> {
+                          asyncWorkerEntered.countDown();
+                          assertThat(allowAsyncWorker.await(5, SECONDS)).isTrue();
+                          r.run();
+                        }));
+          }
+        };
+
+    try {
+      SequentialExecutor executor = new SequentialExecutor(hybridDelegate);
+      RuntimeException thrown =
+          assertThrows(
+              RuntimeException.class,
+              () ->
+                  executor.tryExecuteCallbackTurn(() -> {
+                    order.add("cb1");
+                    assertThat(
+                            executor.tryExecuteCallbackTurn(() -> {
+                              if (active.getAndSet(true)) {
+                                overlapDetected.set(true);
+                              }
+                              order.add("cb2");
+                              active.set(false);
+                            }))
+                        .isTrue();
+                    throw boom;
+                  }));
+      assertThat(thrown).isSameInstanceAs(boom);
+      awaitLatch(asyncWorkerEntered, asyncWorkerError);
+
+      assertThat(
+              executor.tryExecuteCallbackTurn(() -> {
+                if (active.getAndSet(true)) {
+                  overlapDetected.set(true);
+                }
+                order.add("cb3");
+                active.set(false);
+                cb3Done.countDown();
+              }))
+          .isTrue();
+      assertThat(delegateCalls.get()).isEqualTo(2);
+
+      allowAsyncWorker.countDown();
+      awaitLatch(cb3Done, asyncWorkerError);
+      rethrowIfPresent(asyncWorkerError);
+      assertThat(overlapDetected.get()).isFalse();
+      assertThat(order).containsExactly("cb1", "cb2", "cb3").inOrder();
+    } finally {
+      allowAsyncWorker.countDown();
+    }
+  }
+
+  @Test
+  public void delegateThrowsAfterDispatchingAsyncWorker_preservesPendingSubmissionClaim()
+      throws Exception {
+    AtomicInteger delegateCalls = new AtomicInteger();
+    CountDownLatch workerEnteredTurn = new CountDownLatch(1);
+    CountDownLatch releaseFirstTurn = new CountDownLatch(1);
+    CountDownLatch secondTurnDone = new CountDownLatch(1);
+    AtomicBoolean overlapDetected = new AtomicBoolean(false);
+    AtomicBoolean active = new AtomicBoolean(false);
+    RuntimeException postDispatchError = new RuntimeException("post-dispatch boom");
+    ExecutorService pool = newPool(2);
+
+    Executor postDispatchThrowingDelegate =
+        r -> {
+          delegateCalls.incrementAndGet();
+          pool.execute(r);
+          try {
+            assertThat(workerEnteredTurn.await(5, SECONDS)).isTrue();
+          } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+          }
+          throw postDispatchError;
+        };
+
+    SequentialExecutor executor = new SequentialExecutor(postDispatchThrowingDelegate);
+    AtomicBoolean secondTurnAccepted = new AtomicBoolean(false);
+    try {
+      RuntimeException thrown =
+          assertThrows(
+              RuntimeException.class,
+              () ->
+                  executor.tryExecuteCallbackTurn(() -> {
+                    active.set(true);
+                    // Enqueue cb2 BEFORE postDispatchThrowingDelegate throws so queue is non-empty
+                    // when submitToDelegate's finally inspects pendingSubmissionId == 0.
+                    secondTurnAccepted.set(
+                        executor.tryExecuteCallbackTurn(() -> {
+                          if (active.get()) {
+                            overlapDetected.set(true);
+                          }
+                          secondTurnDone.countDown();
+                        }));
+                    workerEnteredTurn.countDown();
+                    try {
+                      var _ = releaseFirstTurn.await(5, SECONDS);
+                    } catch (InterruptedException e) {
+                      Thread.currentThread().interrupt();
+                    } finally {
+                      active.set(false);
+                    }
+                  }));
+      assertThat(thrown).isSameInstanceAs(postDispatchError);
+      assertThat(secondTurnAccepted.get()).isTrue();
+
+      // Because drainQueue() cleared pendingSubmissionId = 0 before running the turn, the throwing
+      // submitToDelegate must NOT retry or spawn a second concurrent worker for queued cb2.
+      assertThat(delegateCalls.get()).isEqualTo(1);
+
+      releaseFirstTurn.countDown();
+      assertThat(secondTurnDone.await(5, SECONDS)).isTrue();
+      assertThat(overlapDetected.get()).isFalse();
+    } finally {
+      releaseFirstTurn.countDown();
+    }
+  }
+
+  @Test
+  public void delegateThrowsBeforeAsyncWorkerEntersDrainQueue_preservesMutualExclusion()
+      throws Exception {
+    CountDownLatch worker1Queued = new CountDownLatch(1);
+    CountDownLatch releaseStaleWorker1 = new CountDownLatch(1);
+    CountDownLatch staleWorker1Returned = new CountDownLatch(1);
+    CountDownLatch taskAEntered = new CountDownLatch(1);
+    CountDownLatch releaseTaskA = new CountDownLatch(1);
+    CountDownLatch taskBDone = new CountDownLatch(1);
+    CountDownLatch followUpDone = new CountDownLatch(1);
+    AtomicInteger delegateCalls = new AtomicInteger();
+    AtomicInteger active = new AtomicInteger();
+    AtomicBoolean overlapDetected = new AtomicBoolean(false);
+    RuntimeException postDispatchBoom =
+        new RuntimeException("post-dispatch throw before drainQueue entry");
+    ExecutorService pool = newPool(2);
+
+    AtomicReference<@Nullable Throwable> staleWorkerError = new AtomicReference<>();
+    SequentialExecutor executor =
+        new SequentialExecutor(r -> {
+          if (delegateCalls.incrementAndGet() == 1) {
+            pool.execute(() -> {
+              worker1Queued.countDown();
+              try {
+                var _ = releaseStaleWorker1.await(5, SECONDS);
+              } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+              }
+              try {
+                runCapturing(staleWorkerError, r::run);
+              } finally {
+                staleWorker1Returned.countDown();
+              }
+            });
+            try {
+              assertThat(worker1Queued.await(5, SECONDS)).isTrue();
+            } catch (InterruptedException e) {
+              Thread.currentThread().interrupt();
+            }
+            throw postDispatchBoom;
+          }
+          pool.execute(() -> runCapturing(staleWorkerError, r::run));
+        });
+
+    try {
+      RuntimeException thrown =
+          assertThrows(RuntimeException.class, () -> executor.execute(() -> {}));
+      assertThat(thrown).isSameInstanceAs(postDispatchBoom);
+
+      // Enqueue taskA (dispatches worker #2) and taskB (queued behind taskA).
+      executor.execute(() -> {
+        if (active.incrementAndGet() != 1) {
+          overlapDetected.set(true);
+        }
+        taskAEntered.countDown();
+        try {
+          var _ = releaseTaskA.await(5, SECONDS);
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+        } finally {
+          active.decrementAndGet();
+        }
+      });
+      executor.execute(() -> {
+        if (active.incrementAndGet() != 1) {
+          overlapDetected.set(true);
+        }
+        taskBDone.countDown();
+        active.decrementAndGet();
+      });
+
+      awaitLatch(taskAEntered, staleWorkerError);
+      // Release stale worker #1 while worker #2 holds permitHeld == true running taskA: worker #1
+      // must return immediately without stealing taskB or clearing permitHeld.
+      releaseStaleWorker1.countDown();
+      awaitLatch(staleWorker1Returned, staleWorkerError);
+      assertThat(taskBDone.getCount()).isEqualTo(1);
+      assertThat(overlapDetected.get()).isFalse();
+
+      releaseTaskA.countDown();
+      awaitLatch(taskBDone, staleWorkerError);
+      assertThat(overlapDetected.get()).isFalse();
+
+      executor.execute(followUpDone::countDown);
+      awaitLatch(followUpDone, staleWorkerError);
+      rethrowIfPresent(staleWorkerError);
+    } finally {
+      releaseStaleWorker1.countDown();
+      releaseTaskA.countDown();
+    }
+  }
+
+  @Test
+  public void initialDelegateRejection_rollsBackByIdentityAndResetsIdle() throws Exception {
+    AtomicInteger calls = new AtomicInteger();
+    RejectedExecutionException busy = new RejectedExecutionException("busy");
+    Executor rejectingFirst =
+        r -> {
+          if (calls.incrementAndGet() == 1) {
+            throw busy;
+          }
+          r.run();
+        };
+    SequentialExecutor executor = new SequentialExecutor(rejectingFirst);
+    AtomicBoolean firstRan = new AtomicBoolean(false);
     AtomicBoolean secondRan = new AtomicBoolean(false);
 
-    executor.execute(
-        () -> {
-          latch.countDown();
-          throw new RuntimeException("Simulated task failure");
-        });
-    executor.execute(
-        () -> {
-          secondRan.set(true);
-          latch.countDown();
-        });
+    RejectedExecutionException thrown =
+        assertThrows(
+            RejectedExecutionException.class,
+            () -> executor.tryExecuteCallbackTurn(() -> firstRan.set(true)));
+    assertThat(thrown).isSameInstanceAs(busy);
+    assertThat(thrown.getSuppressed()).isEmpty();
+    assertThat(calls.get()).isEqualTo(1);
+    assertThat(firstRan.get()).isFalse();
 
-    latch.await();
+    assertThat(executor.tryExecuteCallbackTurn(() -> secondRan.set(true))).isTrue();
+    assertThat(firstRan.get()).isFalse();
     assertThat(secondRan.get()).isTrue();
+
+    // Error thrown by delegate.execute(worker) also rolls back and resets idle state cleanly.
+    AtomicInteger errorCalls = new AtomicInteger();
+    AssertionError delegateError = new AssertionError("delegate-oom-like-error");
+    SequentialExecutor errorExec =
+        new SequentialExecutor(r -> {
+          if (errorCalls.incrementAndGet() == 1) {
+            throw delegateError;
+          }
+          r.run();
+        });
+    AtomicBoolean errorFirstRan = new AtomicBoolean(false);
+    AtomicBoolean errorRecoveryRan = new AtomicBoolean(false);
+    AssertionError thrownError =
+        assertThrows(AssertionError.class, () -> errorExec.execute(() -> errorFirstRan.set(true)));
+    assertThat(thrownError).isSameInstanceAs(delegateError);
+    assertThat(errorCalls.get()).isEqualTo(1);
+    assertThat(errorFirstRan.get()).isFalse();
+    errorExec.execute(() -> errorRecoveryRan.set(true));
+    assertThat(errorFirstRan.get()).isFalse();
+    assertThat(errorRecoveryRan.get()).isTrue();
+
+    // Identity rollback check: value-equal Runnables (r1, r2, r3) and a hostile Runnable whose
+    // equals() throws must roll back the rejecting submission from the tail by reference identity
+    // (==), leaving surviving r2 queued to drain once delegate recovers.
+    CountDownLatch delegateEntered = new CountDownLatch(1);
+    CountDownLatch peerEnqueued = new CountDownLatch(1);
+    CountDownLatch r2Done = new CountDownLatch(1);
+    CountDownLatch followUpDone = new CountDownLatch(1);
+    AtomicBoolean r1Ran = new AtomicBoolean(false);
+    AtomicBoolean r3Ran = new AtomicBoolean(false);
+    AtomicBoolean hostileRan = new AtomicBoolean(false);
+    AtomicInteger identityCalls = new AtomicInteger();
+    ExecutorService pool = newPool(1);
+    AtomicReference<@Nullable Throwable> t1Error = new AtomicReference<>();
+
+    SequentialExecutor identityExec =
+        new SequentialExecutor(r -> {
+          int call = identityCalls.incrementAndGet();
+          if (call == 1) {
+            delegateEntered.countDown();
+            try {
+              assertThat(peerEnqueued.await(5, SECONDS)).isTrue();
+            } catch (InterruptedException e) {
+              Thread.currentThread().interrupt();
+            }
+            throw busy;
+          }
+          if (call == 2 || call == 3) {
+            throw busy;
+          }
+          pool.execute(r);
+        });
+
+    final class EqualRunnable implements Runnable {
+      private final Runnable body;
+
+      EqualRunnable(Runnable body) {
+        this.body = body;
+      }
+
+      @Override
+      public void run() {
+        body.run();
+      }
+
+      @Override
+      public boolean equals(@Nullable Object other) {
+        return other instanceof EqualRunnable;
+      }
+
+      @Override
+      public int hashCode() {
+        return 1;
+      }
+    }
+
+    Runnable r1 = new EqualRunnable(() -> r1Ran.set(true));
+    Runnable r2 = new EqualRunnable(r2Done::countDown);
+    Runnable r3 = new EqualRunnable(() -> r3Ran.set(true));
+    Runnable hostile =
+        new Runnable() {
+          @Override
+          public void run() {
+            hostileRan.set(true);
+          }
+
+          @Override
+          public boolean equals(@Nullable Object other) {
+            throw new AssertionError("rollback must compare by reference identity, not equals()");
+          }
+
+          @Override
+          public int hashCode() {
+            return 1;
+          }
+        };
+    Thread t1 =
+        startDaemon(
+            t1Error,
+            () -> {
+              RejectedExecutionException err =
+                  assertThrows(RejectedExecutionException.class, () -> identityExec.execute(r1));
+              assertThat(err).isSameInstanceAs(busy);
+              assertThat(err.getSuppressed()).isEmpty();
+            });
+    try {
+      awaitLatch(delegateEntered, t1Error);
+      identityExec.execute(r2);
+      peerEnqueued.countDown();
+    } finally {
+      peerEnqueued.countDown();
+      joinQuietly(t1);
+    }
+    assertTerminated(t1);
+    rethrowIfPresent(t1Error);
+    assertThat(identityCalls.get()).isEqualTo(1);
+    assertThat(r2Done.getCount()).isEqualTo(1);
+
+    // Call 2: value-equal r3 appended behind surviving r2 ([r2, r3]) must roll back tail r3,
+    // killing pollFirst() / queue.remove() mutants that would remove head r2 instead.
+    RejectedExecutionException r3Err =
+        assertThrows(RejectedExecutionException.class, () -> identityExec.execute(r3));
+    assertThat(r3Err).isSameInstanceAs(busy);
+    assertThat(r3Err.getSuppressed()).isEmpty();
+
+    // Call 3: hostile Runnable appended behind r2 ([r2, hostile]) must roll back by == without
+    // invoking equals(), killing removeLastOccurrence() mutants.
+    RejectedExecutionException hostileErr =
+        assertThrows(RejectedExecutionException.class, () -> identityExec.execute(hostile));
+    assertThat(hostileErr).isSameInstanceAs(busy);
+    assertThat(hostileErr.getSuppressed()).isEmpty();
+
+    // Call 4: reset idle state allows a follow-up submission to drain surviving r2 and then itself.
+    identityExec.execute(followUpDone::countDown);
+    assertThat(r2Done.await(5, SECONDS)).isTrue();
+    assertThat(followUpDone.await(5, SECONDS)).isTrue();
+    assertThat(r1Ran.get()).isFalse();
+    assertThat(r3Ran.get()).isFalse();
+    assertThat(hostileRan.get()).isFalse();
+    assertThat(identityCalls.get()).isEqualTo(4);
+
+    // Duplicate same-reference Runnable rollback removes only one copy, preserving the peer's copy.
+    CountDownLatch dupEntered = new CountDownLatch(1);
+    CountDownLatch dupPeerEnqueued = new CountDownLatch(1);
+    CountDownLatch dupDone = new CountDownLatch(1);
+    AtomicInteger sharedRuns = new AtomicInteger();
+    AtomicInteger dupCalls = new AtomicInteger();
+    AtomicReference<@Nullable Throwable> dupError = new AtomicReference<>();
+    RejectedExecutionException dupReject = new RejectedExecutionException("dup-busy");
+    ExecutorService dupPool = newPool(1);
+    SequentialExecutor dupExec =
+        new SequentialExecutor(r -> {
+          if (dupCalls.incrementAndGet() == 1) {
+            dupEntered.countDown();
+            try {
+              assertThat(dupPeerEnqueued.await(5, SECONDS)).isTrue();
+            } catch (InterruptedException e) {
+              Thread.currentThread().interrupt();
+            }
+            throw dupReject;
+          }
+          dupPool.execute(r);
+        });
+    Runnable sharedTask = sharedRuns::incrementAndGet;
+    Thread dupThread =
+        startDaemon(
+            dupError,
+            () -> {
+              RejectedExecutionException err =
+                  assertThrows(RejectedExecutionException.class, () -> dupExec.execute(sharedTask));
+              assertThat(err).isSameInstanceAs(dupReject);
+            });
+    try {
+      awaitLatch(dupEntered, dupError);
+      dupExec.execute(sharedTask);
+      dupPeerEnqueued.countDown();
+    } finally {
+      dupPeerEnqueued.countDown();
+      joinQuietly(dupThread);
+    }
+    assertTerminated(dupThread);
+    rethrowIfPresent(dupError);
+    assertThat(dupCalls.get()).isEqualTo(1);
+    // Trailing FIFO sentinel triggers worker #2 and ensures every surviving copy runs first.
+    dupExec.execute(dupDone::countDown);
+    assertThat(dupDone.await(5, SECONDS)).isTrue();
+    assertThat(sharedRuns.get()).isEqualTo(1);
+    assertThat(dupCalls.get()).isEqualTo(2);
+
+    // Closed-on-rejection queue clearing: if treeClosingCheck flips true before delegate rejects
+    // while a peer is queued, submitToDelegate clears the entire queue and resets idle state.
+    CountDownLatch closedEntered = new CountDownLatch(1);
+    CountDownLatch closedReady = new CountDownLatch(1);
+    AtomicBoolean closing = new AtomicBoolean(false);
+    AtomicBoolean closedPeerRan = new AtomicBoolean(false);
+    AtomicBoolean closedFollowUpRan = new AtomicBoolean(false);
+    AtomicInteger closedCalls = new AtomicInteger();
+    RejectedExecutionException closedReject = new RejectedExecutionException("closed-reject");
+    AtomicReference<@Nullable Throwable> closedError = new AtomicReference<>();
+    SequentialExecutor closedExec =
+        new SequentialExecutor(r -> {
+          if (closedCalls.incrementAndGet() == 1) {
+            closedEntered.countDown();
+            try {
+              assertThat(closedReady.await(5, SECONDS)).isTrue();
+            } catch (InterruptedException e) {
+              Thread.currentThread().interrupt();
+            }
+            throw closedReject;
+          }
+          r.run();
+        });
+    closedExec.setTreeClosingCheck(closing::get);
+    Thread closedThread =
+        startDaemon(
+            closedError,
+            () -> {
+              RejectedExecutionException err =
+                  assertThrows(
+                      RejectedExecutionException.class,
+                      () -> closedExec.tryExecuteCallbackTurn(() -> {}));
+              assertThat(err).isSameInstanceAs(closedReject);
+              assertThat(err.getSuppressed()).isEmpty();
+            });
+    try {
+      awaitLatch(closedEntered, closedError);
+      assertThat(closedExec.tryExecuteCallbackTurn(() -> closedPeerRan.set(true))).isTrue();
+      closing.set(true);
+      closedReady.countDown();
+    } finally {
+      closedReady.countDown();
+      joinQuietly(closedThread);
+    }
+    assertTerminated(closedThread);
+    rethrowIfPresent(closedError);
+    assertThat(closedCalls.get()).isEqualTo(1);
+    // Flip closing back only in this unit test to observe that submitToDelegate cleared the queued
+    // peer and reset pendingSubmissionId rather than leaving the peer behind.
+    closing.set(false);
+    closedExec.execute(() -> closedFollowUpRan.set(true));
+    assertThat(closedPeerRan.get()).isFalse();
+    assertThat(closedFollowUpRan.get()).isTrue();
+    assertThat(closedCalls.get()).isEqualTo(2);
+
+    // Empty-entry drainQueue() guard: if delegate captures worker and throws before worker.run(),
+    // rollback clears the sole entry; running that stale worker returns cleanly leaving gate idle.
+    List<Runnable> staleWorkers = new ArrayList<>();
+    RejectedExecutionException staleReject = new RejectedExecutionException("stale-reject");
+    AtomicInteger staleCalls = new AtomicInteger();
+    SequentialExecutor staleExec =
+        new SequentialExecutor(r -> {
+          if (staleCalls.incrementAndGet() == 1) {
+            staleWorkers.add(r);
+            throw staleReject;
+          }
+          r.run();
+        });
+    AtomicBoolean rolledBackTaskRan = new AtomicBoolean(false);
+    RejectedExecutionException staleThrown =
+        assertThrows(
+            RejectedExecutionException.class,
+            () -> staleExec.execute(() -> rolledBackTaskRan.set(true)));
+    assertThat(staleThrown).isSameInstanceAs(staleReject);
+    assertThat(staleThrown.getSuppressed()).isEmpty();
+    assertThat(staleCalls.get()).isEqualTo(1);
+    staleWorkers.remove(0).run();
+    assertThat(rolledBackTaskRan.get()).isFalse();
+    AtomicBoolean afterStaleRan = new AtomicBoolean(false);
+    staleExec.execute(() -> afterStaleRan.set(true));
+    assertThat(afterStaleRan.get()).isTrue();
   }
 
   @Test
-  public void execute_nullTask_throwsNullPointerException() {
-    SequentialExecutor executor = new SequentialExecutor(ForkJoinPool.commonPool());
-    assertThrows(NullPointerException.class, () -> executor.execute(null));
+  public void
+      deferredAttachmentClose_combinesFailuresScrubsInterruptAndRejectsDuplicateTermination()
+          throws Exception {
+    // 1. CallbackTurn throw + deferred close throw combine cleanly, scrub interrupt, and reject
+    // duplicate termination both while deferred and after completion.
+    RuntimeException callbackBoom = new RuntimeException("callback-boom");
+    AssertionError closeBoom = new AssertionError("close-error");
+    AtomicReference<@Nullable Throwable> carrierCaught = new AtomicReference<>();
+    AtomicBoolean carrierInterruptedOnExit = new AtomicBoolean(true);
+    AtomicInteger duplicateRuns = new AtomicInteger();
+    CountDownLatch closeEntered = new CountDownLatch(1);
+    CountDownLatch allowCloseExit = new CountDownLatch(1);
+    CountDownLatch carrierDone = new CountDownLatch(1);
+
+    ExecutorService pool = newPool(1);
+    Executor catchingDelegate =
+        r ->
+            pool.execute(() -> {
+              try {
+                r.run();
+              } catch (Throwable t) {
+                carrierCaught.set(t);
+                carrierInterruptedOnExit.set(Thread.currentThread().isInterrupted());
+              } finally {
+                var _ = Thread.interrupted();
+                carrierDone.countDown();
+              }
+            });
+    SequentialExecutor executor = new SequentialExecutor(catchingDelegate);
+
+    try {
+      assertThat(
+              executor.tryExecuteCallbackTurn(() -> {
+                executor.terminateFromRollback(() -> {
+                  closeEntered.countDown();
+                  try {
+                    var _ = allowCloseExit.await(5, SECONDS);
+                  } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                  }
+                  Thread.currentThread().interrupt();
+                  throw closeBoom;
+                });
+                IllegalStateException dupRollbackInTurn =
+                    assertThrows(
+                        IllegalStateException.class,
+                        () -> executor.terminateFromRollback(duplicateRuns::incrementAndGet));
+                assertThat(dupRollbackInTurn)
+                    .hasMessageThat()
+                    .contains("SequentialExecutor already terminated");
+                IllegalStateException dupLastVtInTurn =
+                    assertThrows(
+                        IllegalStateException.class,
+                        () ->
+                            executor.terminateFromLastVirtualThread(
+                                duplicateRuns::incrementAndGet, duplicateRuns::incrementAndGet));
+                assertThat(dupLastVtInTurn)
+                    .hasMessageThat()
+                    .contains("SequentialExecutor already terminated");
+                throw callbackBoom;
+              }))
+          .isTrue();
+
+      awaitLatch(closeEntered, carrierCaught);
+      // Duplicate termination while deferred close is actively running also fails fast.
+      IllegalStateException dupWhileDraining =
+          assertThrows(
+              IllegalStateException.class,
+              () -> executor.terminateFromRollback(duplicateRuns::incrementAndGet));
+      assertThat(dupWhileDraining)
+          .hasMessageThat()
+          .contains("SequentialExecutor already terminated");
+      allowCloseExit.countDown();
+
+      assertThat(carrierDone.await(5, SECONDS)).isTrue();
+      assertThat(carrierCaught.get()).isSameInstanceAs(callbackBoom);
+      assertThat(callbackBoom.getSuppressed()).asList().containsExactly(closeBoom);
+      assertThat(carrierInterruptedOnExit.get()).isFalse();
+
+      // Duplicate termination after permit release also fails fast without running hooks.
+      IllegalStateException dupAfterClose =
+          assertThrows(
+              IllegalStateException.class,
+              () -> executor.terminateFromRollback(duplicateRuns::incrementAndGet));
+      assertThat(dupAfterClose)
+          .hasMessageThat()
+          .contains("SequentialExecutor already terminated");
+      IllegalStateException dupLastVtAfterClose =
+          assertThrows(
+              IllegalStateException.class,
+              () ->
+                  executor.terminateFromLastVirtualThread(
+                      duplicateRuns::incrementAndGet, duplicateRuns::incrementAndGet));
+      assertThat(dupLastVtAfterClose)
+          .hasMessageThat()
+          .contains("SequentialExecutor already terminated");
+      assertThat(duplicateRuns.get()).isEqualTo(0);
+    } finally {
+      allowCloseExit.countDown();
+    }
+
+    // 2. Same-instance failure thrown by both CallbackTurn and deferred close avoids
+    // IllegalArgumentException self-suppression.
+    List<Runnable> selfSupWorkers = new ArrayList<>();
+    SequentialExecutor selfSupExec = new SequentialExecutor(selfSupWorkers::add);
+    RuntimeException sameBoom = new RuntimeException("same-instance-boom");
+    assertThat(
+            selfSupExec.tryExecuteCallbackTurn(() -> {
+              selfSupExec.terminateFromRollback(() -> {
+                throw sameBoom;
+              });
+              throw sameBoom;
+            }))
+        .isTrue();
+    Runnable selfSupWorker = selfSupWorkers.remove(0);
+    RuntimeException thrownSame = assertThrows(RuntimeException.class, selfSupWorker::run);
+    assertThat(thrownSame).isSameInstanceAs(sameBoom);
+    assertThat(thrownSame.getSuppressed()).isEmpty();
+
+    // 3. Duplicate termination after off-worker terminateFromLastVirtualThread.
+    SequentialExecutor offWorkerExec = new SequentialExecutor(Runnable::run);
+    offWorkerExec.terminateFromLastVirtualThread(() -> {}, () -> {});
+    IllegalStateException dupAfterOffWorker =
+        assertThrows(
+            IllegalStateException.class,
+            () ->
+                offWorkerExec.terminateFromLastVirtualThread(
+                    duplicateRuns::incrementAndGet, duplicateRuns::incrementAndGet));
+    assertThat(dupAfterOffWorker)
+        .hasMessageThat()
+        .contains("SequentialExecutor already terminated");
+    IllegalStateException dupRollbackAfterOffWorker =
+        assertThrows(
+            IllegalStateException.class,
+            () -> offWorkerExec.terminateFromRollback(duplicateRuns::incrementAndGet));
+    assertThat(dupRollbackAfterOffWorker)
+        .hasMessageThat()
+        .contains("SequentialExecutor already terminated");
+    assertThat(duplicateRuns.get()).isEqualTo(0);
   }
 
   @Test
-  public void toString_containsDelegate() {
-    Executor delegate = Runnable::run;
-    SequentialExecutor executor = new SequentialExecutor(delegate);
-    assertThat(executor.toString()).contains(delegate.toString());
+  public void onWorkerTerminate_runsPostHookAfterCloseThrowAndIsolatesHostilePostHookError() {
+    List<Runnable> workers = new ArrayList<>();
+    SequentialExecutor exec = new SequentialExecutor(workers::add);
+    RuntimeException closeBoom = new RuntimeException("on-worker-close-boom");
+    AtomicBoolean postHookRan = new AtomicBoolean(false);
+
+    exec.execute(() ->
+        exec.terminateFromLastVirtualThread(
+            () -> {
+              throw closeBoom;
+            },
+            () -> {
+              postHookRan.set(true);
+              Thread.currentThread().interrupt();
+              throw new AssertionError("hostile post-hook error") {
+                @Override
+                public String getMessage() {
+                  throw new AssertionError("hostile post-hook throwable getMessage");
+                }
+              };
+            }));
+
+    Runnable worker = workers.remove(0);
+    RuntimeException thrown = assertThrows(RuntimeException.class, worker::run);
+    assertThat(thrown).isSameInstanceAs(closeBoom);
+    assertThat(postHookRan.get()).isTrue();
+    assertThat(Thread.currentThread().isInterrupted()).isFalse();
+  }
+
+  @Test
+  public void treeClosingCheck_discardsQueuedTurnsAndPreventsRescheduleOnThrow() {
+    AtomicBoolean treeClosing = new AtomicBoolean(false);
+    AtomicInteger delegateSubmissions = new AtomicInteger();
+    List<Runnable> deferredDelegateQueue = new ArrayList<>();
+    Executor deferredDelegate =
+        r -> {
+          delegateSubmissions.incrementAndGet();
+          deferredDelegateQueue.add(r);
+        };
+
+    // Case 1: treeClosingCheck flips true before worker entry -> queued turn is discarded.
+    SequentialExecutor executor = new SequentialExecutor(deferredDelegate);
+    executor.setTreeClosingCheck(treeClosing::get);
+    AtomicBoolean entryTurnRan = new AtomicBoolean(false);
+    assertThat(executor.tryExecuteCallbackTurn(() -> entryTurnRan.set(true))).isTrue();
+    assertThat(delegateSubmissions.get()).isEqualTo(1);
+    treeClosing.set(true);
+    deferredDelegateQueue.remove(0).run();
+    assertThat(entryTurnRan.get()).isFalse();
+
+    // Case 2a: treeClosingCheck flips true mid-turn on normal return -> queued second turn is
+    // discarded without running.
+    treeClosing.set(false);
+    SequentialExecutor normalMidExecutor = new SequentialExecutor(deferredDelegate);
+    normalMidExecutor.setTreeClosingCheck(treeClosing::get);
+    AtomicBoolean normalSecondTurnRan = new AtomicBoolean(false);
+    assertThat(normalMidExecutor.tryExecuteCallbackTurn(() -> treeClosing.set(true))).isTrue();
+    assertThat(normalMidExecutor.tryExecuteCallbackTurn(() -> normalSecondTurnRan.set(true)))
+        .isTrue();
+    int normalSubmissionsBeforeRun = delegateSubmissions.get();
+    deferredDelegateQueue.remove(0).run();
+    assertThat(normalSecondTurnRan.get()).isFalse();
+    assertThat(delegateSubmissions.get()).isEqualTo(normalSubmissionsBeforeRun);
+    assertThat(deferredDelegateQueue).isEmpty();
+
+    // Case 2b: treeClosingCheck flips true mid-turn on throw -> queued second turn is discarded
+    // and throwing does not reschedule to delegate.
+    treeClosing.set(false);
+    SequentialExecutor midExecutor = new SequentialExecutor(deferredDelegate);
+    midExecutor.setTreeClosingCheck(treeClosing::get);
+    AtomicBoolean secondTurnRan = new AtomicBoolean(false);
+    RuntimeException boom = new RuntimeException("turn-boom");
+    assertThat(
+            midExecutor.tryExecuteCallbackTurn(() -> {
+              treeClosing.set(true);
+              throw boom;
+            }))
+        .isTrue();
+    assertThat(midExecutor.tryExecuteCallbackTurn(() -> secondTurnRan.set(true))).isTrue();
+    int submissionsBeforeRun = delegateSubmissions.get();
+    Runnable worker = deferredDelegateQueue.remove(0);
+    RuntimeException thrown = assertThrows(RuntimeException.class, worker::run);
+    assertThat(thrown).isSameInstanceAs(boom);
+    assertThat(secondTurnRan.get()).isFalse();
+    assertThat(delegateSubmissions.get()).isEqualTo(submissionsBeforeRun);
+    assertThat(deferredDelegateQueue).isEmpty();
+  }
+
+  @Test
+  public void
+      treeClosingCheckActive_terminateFromLastVirtualThreadAndRollback_runCloseWithoutQueuedPeers() {
+    // 1. On-worker terminateFromLastVirtualThread while treeClosingCheck is already true clears
+    // queued peers eagerly inside the gate and runs close + postHook on the carrier.
+    List<Runnable> workers = new ArrayList<>();
+    AtomicBoolean closing = new AtomicBoolean(false);
+    SequentialExecutor lastVtExec = new SequentialExecutor(workers::add);
+    lastVtExec.setTreeClosingCheck(closing::get);
+    List<String> order = new ArrayList<>();
+    AtomicBoolean queuedPeerRan = new AtomicBoolean(false);
+    AtomicBoolean lastVtHasQueuedAfterTerminate = new AtomicBoolean(true);
+    lastVtExec.execute(() -> {
+      closing.set(true);
+      lastVtExec.terminateFromLastVirtualThread(
+          () -> order.add("close"), () -> order.add("postHook"));
+      // Observe queue.clear() directly before returning to drainQueue()'s teardown branch.
+      lastVtHasQueuedAfterTerminate.set(lastVtExec.hasQueuedEntries());
+    });
+    lastVtExec.execute(() -> queuedPeerRan.set(true));
+    assertThat(workers).hasSize(1);
+    workers.remove(0).run();
+    assertThat(lastVtHasQueuedAfterTerminate.get()).isFalse();
+    assertThat(order).containsExactly("close", "postHook").inOrder();
+    assertThat(queuedPeerRan.get()).isFalse();
+    assertThat(workers).isEmpty();
+    assertThat(lastVtExec.tryExecuteCallbackTurn(() -> {})).isFalse();
+
+    // 2. On-worker terminateFromRollback while treeClosingCheck is already true clears queued peers
+    // eagerly inside the gate and runs close in carrier teardown.
+    closing.set(false);
+    SequentialExecutor onWorkerRollbackExec = new SequentialExecutor(workers::add);
+    onWorkerRollbackExec.setTreeClosingCheck(closing::get);
+    AtomicBoolean rollbackCloseRan = new AtomicBoolean(false);
+    AtomicBoolean rollbackPeerRan = new AtomicBoolean(false);
+    AtomicBoolean rollbackHasQueuedAfterTerminate = new AtomicBoolean(true);
+    assertThat(
+            onWorkerRollbackExec.tryExecuteCallbackTurn(() -> {
+              closing.set(true);
+              onWorkerRollbackExec.terminateFromRollback(() -> rollbackCloseRan.set(true));
+              rollbackHasQueuedAfterTerminate.set(onWorkerRollbackExec.hasQueuedEntries());
+            }))
+        .isTrue();
+    assertThat(onWorkerRollbackExec.tryExecuteCallbackTurn(() -> rollbackPeerRan.set(true)))
+        .isTrue();
+    workers.remove(0).run();
+    assertThat(rollbackHasQueuedAfterTerminate.get()).isFalse();
+    assertThat(rollbackCloseRan.get()).isTrue();
+    assertThat(rollbackPeerRan.get()).isFalse();
+    assertThat(workers).isEmpty();
+  }
+
+  @Test
+  public void
+      terminateFromLastVirtualThread_contendedLockInAttachmentClose_runsOnCarrierWithoutStranding()
+          throws Exception {
+    ExecutorService carrierPool = newPool(1);
+    ReentrantLock contendedLock = new ReentrantLock();
+    CountDownLatch closeEntered = new CountDownLatch(1);
+    CountDownLatch postHookRan = new CountDownLatch(1);
+    AtomicBoolean closeRanOnVirtualThread = new AtomicBoolean(true);
+    AtomicBoolean closeCompletedBeforePostHook = new AtomicBoolean(false);
+    AtomicBoolean closeCompleted = new AtomicBoolean(false);
+    AtomicReference<@Nullable Thread> carrierThread = new AtomicReference<>();
+    AtomicReference<@Nullable Throwable> workerError = new AtomicReference<>();
+
+    SequentialExecutor executor = new SequentialExecutor(carrierPool);
+    ThreadFactory vtFactory = VirtualThreadSupport.taskThreadFactory(executor);
+
+    Thread vLast;
+    contendedLock.lock();
+    try {
+      vLast =
+          vtFactory.newThread(
+              () ->
+                  runCapturing(
+                      workerError,
+                      () ->
+                          executor.terminateFromLastVirtualThread(
+                              () -> {
+                                carrierThread.set(Thread.currentThread());
+                                closeRanOnVirtualThread.set(Thread.currentThread().isVirtual());
+                                closeEntered.countDown();
+                                contendedLock.lock();
+                                try {
+                                  closeCompleted.set(true);
+                                } finally {
+                                  contendedLock.unlock();
+                                }
+                              },
+                              () -> {
+                                closeCompletedBeforePostHook.set(closeCompleted.get());
+                                postHookRan.countDown();
+                              })));
+      vLast.start();
+      awaitLatch(closeEntered, workerError);
+      // Deterministically verify carrier is parked on contendedLock; postHook must not have run.
+      Thread carrier = carrierThread.get();
+      assertThat(carrier).isNotNull();
+      awaitWaitingThread(carrier, workerError);
+      assertThat(postHookRan.getCount()).isEqualTo(1);
+    } finally {
+      contendedLock.unlock();
+    }
+
+    awaitLatch(postHookRan, workerError);
+    assertThat(vLast.join(Duration.ofSeconds(5))).isTrue();
+    assertThat(vLast.isAlive()).isFalse();
+    rethrowIfPresent(workerError);
+    assertThat(closeRanOnVirtualThread.get()).isFalse();
+    assertThat(closeCompleted.get()).isTrue();
+    assertThat(closeCompletedBeforePostHook.get()).isTrue();
+  }
+
+  @Test
+  public void
+      terminateFromLastVirtualThread_underContendedSpinGate_keepsMountedVirtualThreadAlive()
+          throws Exception {
+    // Verifies the non-unmounting VarHandle spin-gate: while an external caller holds the gate
+    // inside treeClosingCheck and flips closing = true, mounted V_last spins on the carrier rather
+    // than unmounting onto a closed scheduler (which would strand V_last under a blocking lock).
+    ExecutorService carrierPool = newPool(1);
+    AtomicBoolean closing = new AtomicBoolean(false);
+    AtomicBoolean gateHeld = new AtomicBoolean(false);
+    CountDownLatch enteredTerminate = new CountDownLatch(1);
+    AtomicBoolean sawVtUnmounted = new AtomicBoolean(false);
+    AtomicBoolean terminateReturned = new AtomicBoolean(false);
+    AtomicBoolean closeRan = new AtomicBoolean(false);
+    AtomicBoolean terminateReturnedWhileGateHeld = new AtomicBoolean(false);
+    AtomicBoolean closeRanWhileGateHeld = new AtomicBoolean(false);
+    AtomicBoolean closeRanOnVirtualThread = new AtomicBoolean(true);
+    CountDownLatch vtMounted = new CountDownLatch(1);
+    CountDownLatch postHookDone = new CountDownLatch(1);
+    AtomicReference<@Nullable Thread> externalHolderRef = new AtomicReference<>();
+    AtomicReference<@Nullable Thread> vLastRef = new AtomicReference<>();
+    AtomicReference<@Nullable Throwable> workerError = new AtomicReference<>();
+
+    SequentialExecutor executor = new SequentialExecutor(carrierPool);
+    executor.setTreeClosingCheck(() -> {
+      if (Thread.currentThread() == externalHolderRef.get()) {
+        closing.set(true);
+        gateHeld.set(true);
+        try {
+          if (!enteredTerminate.await(5, SECONDS)) {
+            workerError.compareAndSet(
+                null,
+                new AssertionError("Timed out waiting for vLast to enter terminate"));
+            return true;
+          }
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+          workerError.compareAndSet(null, e);
+          return true;
+        }
+        // Hold the gate briefly while V_last is contending on acquireGate(): under a blocking lock
+        // V_last unmounts into WAITING and is stranded once closing == true.
+        long holdStart = System.nanoTime();
+        Thread vLast = vLastRef.get();
+        while ((System.nanoTime() - holdStart) < MILLISECONDS.toNanos(25)) {
+          if (vLast != null
+              && (vLast.getState() == Thread.State.WAITING
+                  || vLast.getState() == Thread.State.BLOCKED)) {
+            sawVtUnmounted.set(true);
+            break;
+          }
+          LockSupport.parkNanos(MILLISECONDS.toNanos(1));
+        }
+        terminateReturnedWhileGateHeld.set(terminateReturned.get());
+        closeRanWhileGateHeld.set(closeRan.get());
+        return true;
+      }
+      return closing.get();
+    });
+
+    ThreadFactory vtFactory = VirtualThreadSupport.taskThreadFactory(executor);
+    Thread vLast =
+        vtFactory.newThread(
+            () ->
+                runCapturing(
+                    workerError,
+                    () -> {
+                      vtMounted.countDown();
+                      long spinStart = System.nanoTime();
+                      while (!gateHeld.get()
+                          && (System.nanoTime() - spinStart) < SECONDS.toNanos(5)) {
+                        Thread.onSpinWait();
+                      }
+                      assertThat(gateHeld.get()).isTrue();
+                      enteredTerminate.countDown();
+                      executor.terminateFromLastVirtualThread(
+                          () -> {
+                            closeRanOnVirtualThread.set(Thread.currentThread().isVirtual());
+                            closeRan.set(true);
+                          },
+                          postHookDone::countDown);
+                      terminateReturned.set(true);
+                    }));
+    vLastRef.set(vLast);
+    vLast.start();
+    Thread externalHolder = null;
+    try {
+      awaitLatch(vtMounted, workerError);
+      externalHolder =
+          startDaemon(
+              workerError,
+              () -> {
+                externalHolderRef.set(Thread.currentThread());
+                assertThat(executor.tryExecuteCallbackTurn(() -> {})).isFalse();
+              });
+      joinQuietly(externalHolder);
+      awaitLatch(postHookDone, workerError);
+      assertThat(vLast.join(Duration.ofSeconds(5))).isTrue();
+    } finally {
+      gateHeld.set(true);
+      enteredTerminate.countDown();
+      if (externalHolder != null) {
+        joinQuietly(externalHolder);
+      }
+      joinQuietly(vLast);
+    }
+    rethrowIfPresent(workerError);
+    assertTerminated(externalHolder);
+    assertThat(vLast.isAlive()).isFalse();
+    assertThat(sawVtUnmounted.get()).isFalse();
+    assertThat(terminateReturnedWhileGateHeld.get()).isFalse();
+    assertThat(closeRanWhileGateHeld.get()).isFalse();
+    assertThat(closeRan.get()).isTrue();
+    assertThat(closeRanOnVirtualThread.get()).isFalse();
+  }
+
+  @Test
+  public void offWorkerInlineHooks_drainSubmittersPropagateCloseErrorAndHandleInterrupts()
+      throws Exception {
+    // 1. Platform thread preserves interrupt status; inline hook runs outside spin-gate (re-entrant
+    // calls succeed); postHook failures are isolated; throwing attachmentClose still invokes
+    // postHook and propagates closeBoom.
+    SequentialExecutor platformExec = new SequentialExecutor(Runnable::run);
+    AtomicBoolean hookRan = new AtomicBoolean(false);
+    AtomicBoolean reentrantAccepted = new AtomicBoolean(false);
+    AtomicBoolean reentrantTurnRan = new AtomicBoolean(false);
+    Thread.currentThread().interrupt();
+    try {
+      platformExec.runAfterCurrentVirtualThread(() -> {
+        hookRan.set(true);
+        reentrantAccepted.set(
+            platformExec.tryExecuteCallbackTurn(() -> reentrantTurnRan.set(true)));
+        throw new IllegalStateException("isolated inline post-hook failure");
+      });
+      assertThat(hookRan.get()).isTrue();
+      assertThat(reentrantAccepted.get()).isTrue();
+      assertThat(reentrantTurnRan.get()).isTrue();
+      assertThat(Thread.currentThread().isInterrupted()).isTrue();
+    } finally {
+      var _ = Thread.interrupted();
+    }
+
+    List<String> order = new ArrayList<>();
+    RuntimeException closeBoom = new RuntimeException("inline-close-boom");
+    Thread.currentThread().interrupt();
+    try {
+      RuntimeException thrown =
+          assertThrows(
+              RuntimeException.class,
+              () ->
+                  platformExec.terminateFromLastVirtualThread(
+                      () -> {
+                        order.add("close");
+                        throw closeBoom;
+                      },
+                      () -> {
+                        order.add("postHook");
+                        throw new IllegalStateException("isolated inline terminate post-hook");
+                      }));
+      assertThat(thrown).isSameInstanceAs(closeBoom);
+      assertThat(order).containsExactly("close", "postHook").inOrder();
+      assertThat(Thread.currentThread().isInterrupted()).isTrue();
+    } finally {
+      var _ = Thread.interrupted();
+    }
+
+    // 2. Off-worker virtual thread scrubs interrupt before attachmentClose and before postHook.
+    AtomicBoolean closeSawVtInterrupt = new AtomicBoolean(true);
+    AtomicBoolean postHookSawVtInterrupt = new AtomicBoolean(true);
+    AtomicBoolean runAfterSawVtInterrupt = new AtomicBoolean(true);
+    AtomicReference<@Nullable Throwable> vtError = new AtomicReference<>();
+    Thread offWorkerVt =
+        Thread.ofVirtual()
+            .start(() ->
+                runCapturing(
+                    vtError,
+                    () -> {
+                      SequentialExecutor vtExec1 = new SequentialExecutor(Runnable::run);
+                      Thread.currentThread().interrupt();
+                      vtExec1.runAfterCurrentVirtualThread(
+                          () -> runAfterSawVtInterrupt.set(Thread.currentThread().isInterrupted()));
+
+                      SequentialExecutor vtExec2 = new SequentialExecutor(Runnable::run);
+                      Thread.currentThread().interrupt();
+                      vtExec2.terminateFromLastVirtualThread(
+                          () -> {
+                            closeSawVtInterrupt.set(Thread.currentThread().isInterrupted());
+                            Thread.currentThread().interrupt();
+                          },
+                          () -> postHookSawVtInterrupt.set(Thread.currentThread().isInterrupted()));
+                    }));
+    assertThat(offWorkerVt.join(Duration.ofSeconds(5))).isTrue();
+    rethrowIfPresent(vtError);
+    assertThat(runAfterSawVtInterrupt.get()).isFalse();
+    assertThat(closeSawVtInterrupt.get()).isFalse();
+    assertThat(postHookSawVtInterrupt.get()).isFalse();
+
+    // 3. Off-worker terminateFromLastVirtualThread drains an in-flight submitter, clears queued
+    // tasks, and rejects post-termination submissions.
+    CountDownLatch delegateEntered = new CountDownLatch(1);
+    CountDownLatch releaseDelegate = new CountDownLatch(1);
+    AtomicBoolean submitExited = new AtomicBoolean(false);
+    AtomicBoolean closeSawSubmitExited = new AtomicBoolean(false);
+    AtomicBoolean queuedTaskRan = new AtomicBoolean(false);
+    AtomicInteger delegateCalls = new AtomicInteger();
+    AtomicReference<@Nullable Runnable> capturedWorker = new AtomicReference<>();
+    AtomicReference<@Nullable Throwable> drainError = new AtomicReference<>();
+    SequentialExecutor drainExec =
+        new SequentialExecutor(r -> {
+          delegateCalls.incrementAndGet();
+          capturedWorker.set(r);
+          delegateEntered.countDown();
+          try {
+            assertThat(releaseDelegate.await(5, SECONDS)).isTrue();
+          } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            drainError.compareAndSet(null, e);
+          } finally {
+            submitExited.set(true);
+          }
+        });
+    Thread submitter =
+        startDaemon(drainError, () -> drainExec.execute(() -> queuedTaskRan.set(true)));
+    Thread offWorkerTerminator = null;
+    try {
+      awaitLatch(delegateEntered, drainError);
+      offWorkerTerminator =
+          startDaemon(
+              drainError,
+              () ->
+                  drainExec.terminateFromLastVirtualThread(
+                      () -> closeSawSubmitExited.set(submitExited.get()), () -> {}));
+      awaitWaitingThread(offWorkerTerminator, drainError);
+      assertThat(submitExited.get()).isFalse();
+      releaseDelegate.countDown();
+    } finally {
+      releaseDelegate.countDown();
+      joinQuietly(submitter);
+      if (offWorkerTerminator != null) {
+        joinQuietly(offWorkerTerminator);
+      }
+    }
+    assertTerminated(submitter);
+    assertTerminated(offWorkerTerminator);
+    rethrowIfPresent(drainError);
+    assertThat(closeSawSubmitExited.get()).isTrue();
+    assertThat(drainExec.hasQueuedEntries()).isFalse();
+    Runnable staleWorker = capturedWorker.get();
+    assertThat(staleWorker).isNotNull();
+    staleWorker.run();
+    assertThat(queuedTaskRan.get()).isFalse();
+    assertThat(drainExec.tryExecuteCallbackTurn(() -> {})).isFalse();
+    assertThat(delegateCalls.get()).isEqualTo(1);
+  }
+
+  @Test
+  public void unparkWaiter_isolatesForeignVirtualThreadSchedulerRejection() throws Exception {
+    // When a drain waiter is a foreign custom-scheduled virtual thread whose scheduler rejects
+    // LockSupport.unpark(waiter), submitToDelegate isolates the failure instead of leaking it to
+    // the healthy target tree's submitter.
+    ExecutorService foreignPool = newPool(1);
+    AtomicBoolean rejectForeign = new AtomicBoolean(false);
+    AtomicInteger foreignRuns = new AtomicInteger();
+    AtomicInteger foreignRejectCount = new AtomicInteger();
+    CountDownLatch foreignUnmounted = new CountDownLatch(1);
+    AtomicReference<@Nullable Runnable> rejectedContinuation = new AtomicReference<>();
+    RejectedExecutionException foreignBoom = new RejectedExecutionException("foreign-down");
+    Executor foreignScheduler =
+        r -> {
+          if (rejectForeign.get()) {
+            foreignRejectCount.incrementAndGet();
+            rejectedContinuation.set(r);
+            throw foreignBoom;
+          }
+          int runIndex = foreignRuns.incrementAndGet();
+          foreignPool.execute(() -> {
+            try {
+              r.run();
+            } finally {
+              if (runIndex == 1) {
+                foreignUnmounted.countDown();
+              }
+            }
+          });
+        };
+    ThreadFactory foreignVtFactory = VirtualThreadSupport.taskThreadFactory(foreignScheduler);
+
+    CountDownLatch delegateEntered = new CountDownLatch(1);
+    CountDownLatch releaseDelegate = new CountDownLatch(1);
+    CountDownLatch closeDone = new CountDownLatch(1);
+    AtomicBoolean closeRan = new AtomicBoolean(false);
+    AtomicReference<@Nullable Throwable> workerError = new AtomicReference<>();
+
+    SequentialExecutor targetExec =
+        new SequentialExecutor(r -> {
+          delegateEntered.countDown();
+          try {
+            assertThat(releaseDelegate.await(5, SECONDS)).isTrue();
+          } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            workerError.compareAndSet(null, e);
+          }
+        });
+
+    Thread submitter = startDaemon(workerError, () -> targetExec.execute(() -> {}));
+    Thread foreignVt =
+        foreignVtFactory.newThread(
+            () ->
+                runCapturing(
+                    workerError,
+                    () ->
+                        targetExec.terminateFromRollback(() -> {
+                          closeRan.set(true);
+                          closeDone.countDown();
+                        })));
+    try {
+      awaitLatch(delegateEntered, workerError);
+      foreignVt.start();
+      // Wait for the initial continuation to finish unmounting (past VirtualThread.afterYield())
+      // so submitter's unpark always triggers foreignScheduler.execute() on the submitter thread.
+      awaitLatch(foreignUnmounted, workerError);
+      awaitWaitingThread(foreignVt, workerError);
+
+      rejectForeign.set(true);
+      releaseDelegate.countDown();
+      joinQuietly(submitter);
+      assertTerminated(submitter);
+      rethrowIfPresent(workerError);
+      assertThat(foreignRejectCount.get()).isEqualTo(1);
+
+      // Resume the captured foreign continuation so foreignVt completes cleanly before teardown.
+      rejectForeign.set(false);
+      Runnable continuation = rejectedContinuation.getAndSet(null);
+      assertThat(continuation).isNotNull();
+      foreignPool.execute(continuation);
+      awaitLatch(closeDone, workerError);
+      assertThat(foreignVt.join(Duration.ofSeconds(5))).isTrue();
+    } finally {
+      releaseDelegate.countDown();
+      rejectForeign.set(false);
+      joinQuietly(submitter);
+      Runnable continuation = rejectedContinuation.getAndSet(null);
+      if (continuation != null && foreignVt.isAlive()) {
+        foreignPool.execute(continuation);
+      } else if (foreignVt.isAlive()) {
+        LockSupport.unpark(foreignVt);
+      }
+      joinQuietly(foreignVt);
+    }
+    assertTerminated(foreignVt);
+    rethrowIfPresent(workerError);
+    assertThat(closeRan.get()).isTrue();
+  }
+
+  @Test
+  public void inFlightSubmitters_tracksOutOfOrderSubmittersAndReentrantInlineReschedule()
+      throws Exception {
+    // 1. Two concurrent submitters exiting out of order: submitter S1 stays inside delegate while
+    // carrier C1 reschedules (entering and exiting delegate) on the same 1-thread carrier pool,
+    // then runs turn2 and terminates. C1's deferred close must still wait for S1 (kills clear()
+    // and pollFirst() mutants on inFlightSubmitters, since pollFirst() would remove S1 and leave
+    // C1 itself in inFlightSubmitters).
+    ExecutorService carriers = newPool(1);
+    AtomicInteger calls = new AtomicInteger();
+    CountDownLatch call1Entered = new CountDownLatch(1);
+    CountDownLatch releaseCall1 = new CountDownLatch(1);
+    CountDownLatch call2Returned = new CountDownLatch(1);
+    CountDownLatch turn2Entered = new CountDownLatch(1);
+    CountDownLatch postHookDone = new CountDownLatch(1);
+    AtomicBoolean call1Exited = new AtomicBoolean(false);
+    AtomicBoolean closeRan = new AtomicBoolean(false);
+    AtomicBoolean closeSawCall1Exited = new AtomicBoolean(false);
+    AtomicReference<@Nullable Thread> carrierThread = new AtomicReference<>();
+    AtomicReference<@Nullable Throwable> workerError = new AtomicReference<>();
+
+    SequentialExecutor outOfOrderExec =
+        new SequentialExecutor(r -> {
+          int call = calls.incrementAndGet();
+          carriers.execute(() -> runCapturing(workerError, r::run));
+          if (call == 1) {
+            call1Entered.countDown();
+            try {
+              assertThat(releaseCall1.await(5, SECONDS)).isTrue();
+            } catch (InterruptedException e) {
+              Thread.currentThread().interrupt();
+              workerError.compareAndSet(null, e);
+            } finally {
+              call1Exited.set(true);
+            }
+          } else if (call == 2) {
+            call2Returned.countDown();
+          }
+        });
+
+    Thread submitter1 =
+        startDaemon(
+            workerError,
+            () ->
+                outOfOrderExec.execute(() -> {
+                  // Enqueue turn2 and register a post-continuation hook so carrier1 reschedules
+                  // (call #2) while submitter1 is still blocked inside call #1.
+                  outOfOrderExec.execute(() -> {
+                    carrierThread.set(Thread.currentThread());
+                    turn2Entered.countDown();
+                    outOfOrderExec.terminateFromLastVirtualThread(
+                        () -> {
+                          closeSawCall1Exited.set(call1Exited.get());
+                          closeRan.set(true);
+                        },
+                        postHookDone::countDown);
+                  });
+                  outOfOrderExec.runAfterCurrentVirtualThread(() -> {});
+                }));
+    try {
+      awaitLatch(call1Entered, workerError);
+      awaitLatch(call2Returned, workerError);
+      awaitLatch(turn2Entered, workerError);
+      Thread carrier = carrierThread.get();
+      assertThat(carrier).isNotNull();
+      awaitWaitingThread(carrier, workerError);
+      assertThat(closeRan.get()).isFalse();
+      assertThat(call1Exited.get()).isFalse();
+      assertThat(postHookDone.getCount()).isEqualTo(1);
+
+      releaseCall1.countDown();
+      awaitLatch(postHookDone, workerError);
+    } finally {
+      releaseCall1.countDown();
+      joinQuietly(submitter1);
+    }
+    assertTerminated(submitter1);
+    rethrowIfPresent(workerError);
+    assertThat(closeRan.get()).isTrue();
+    assertThat(closeSawCall1Exited.get()).isTrue();
+
+    // 2. Inline re-entrant reschedule (same thread twice in inFlightSubmitters): inner reschedule
+    // exiting must remove only its own occurrence so external rollback still waits for the outer
+    // delegate.execute() call (kills removeIf() mutants on inFlightSubmitters).
+    AtomicInteger inlineCalls = new AtomicInteger();
+    CountDownLatch afterInnerReturn = new CountDownLatch(1);
+    CountDownLatch releaseOuterSubmit = new CountDownLatch(1);
+    AtomicBoolean outerExited = new AtomicBoolean(false);
+    AtomicBoolean inlineCloseRan = new AtomicBoolean(false);
+    AtomicBoolean inlineCloseSawOuterExited = new AtomicBoolean(false);
+    AtomicReference<@Nullable Throwable> inlineError = new AtomicReference<>();
+
+    SequentialExecutor inlineExec =
+        new SequentialExecutor(r -> {
+          int call = inlineCalls.incrementAndGet();
+          if (call == 1) {
+            r.run();
+            // Inner call #2 has already returned and permitHeld is now false, while outer call #1
+            // is still in-flight on this same thread.
+            afterInnerReturn.countDown();
+            try {
+              assertThat(releaseOuterSubmit.await(5, SECONDS)).isTrue();
+            } catch (InterruptedException e) {
+              Thread.currentThread().interrupt();
+              inlineError.compareAndSet(null, e);
+            } finally {
+              outerExited.set(true);
+            }
+          }
+          // Call #2 simply returns without running worker #2.
+        });
+
+    Thread outerSubmitter =
+        startDaemon(
+            inlineError,
+            () ->
+                inlineExec.execute(() -> {
+                  inlineExec.execute(() -> {});
+                  inlineExec.runAfterCurrentVirtualThread(() -> {});
+                }));
+    Thread rollbackThread = null;
+    try {
+      awaitLatch(afterInnerReturn, inlineError);
+      rollbackThread =
+          startDaemon(
+              inlineError,
+              () ->
+                  inlineExec.terminateFromRollback(() -> {
+                    inlineCloseSawOuterExited.set(outerExited.get());
+                    inlineCloseRan.set(true);
+                  }));
+      awaitWaitingThread(rollbackThread, inlineError);
+      assertThat(inlineCloseRan.get()).isFalse();
+      assertThat(outerExited.get()).isFalse();
+
+      releaseOuterSubmit.countDown();
+    } finally {
+      releaseOuterSubmit.countDown();
+      joinQuietly(outerSubmitter);
+      if (rollbackThread != null) {
+        joinQuietly(rollbackThread);
+      }
+    }
+    assertTerminated(outerSubmitter);
+    assertTerminated(rollbackThread);
+    rethrowIfPresent(inlineError);
+    assertThat(inlineCloseRan.get()).isTrue();
+    assertThat(inlineCloseSawOuterExited.get()).isTrue();
+
+    // 3. Self at index 0 with another submitter at index 1 ([T, S2]): T finishes its inline turn,
+    // releases permitHeld, and inside runAfterCurrentVirtualThread (while T is still in
+    // inFlightSubmitters[0]) S2 enters delegate (inFlightSubmitters[1]). T calling
+    // terminateFromRollback must scan past itself at index 0 and wait for S2.
+    AtomicInteger idxCalls = new AtomicInteger();
+    CountDownLatch s2EnteredDelegate = new CountDownLatch(1);
+    CountDownLatch tEnteringRollback = new CountDownLatch(1);
+    CountDownLatch releaseS2 = new CountDownLatch(1);
+    AtomicBoolean s2Exited = new AtomicBoolean(false);
+    AtomicBoolean idxCloseRan = new AtomicBoolean(false);
+    AtomicBoolean idxCloseSawS2Exited = new AtomicBoolean(false);
+    AtomicReference<@Nullable Thread> s2Ref = new AtomicReference<>();
+    AtomicReference<@Nullable Throwable> idxError = new AtomicReference<>();
+
+    SequentialExecutor idxExec =
+        new SequentialExecutor(r -> {
+          int call = idxCalls.incrementAndGet();
+          if (call == 1) {
+            r.run();
+          } else if (call == 2) {
+            s2EnteredDelegate.countDown();
+            try {
+              assertThat(releaseS2.await(5, SECONDS)).isTrue();
+            } catch (InterruptedException e) {
+              Thread.currentThread().interrupt();
+              idxError.compareAndSet(null, e);
+            } finally {
+              s2Exited.set(true);
+            }
+          }
+        });
+
+    Thread tThread =
+        startDaemon(
+            idxError,
+            () ->
+                idxExec.execute(() ->
+                    idxExec.runAfterCurrentVirtualThread(() ->
+                        runCapturing(
+                            idxError,
+                            () -> {
+                              Thread s2 = startDaemon(idxError, () -> idxExec.execute(() -> {}));
+                              s2Ref.set(s2);
+                              awaitLatch(s2EnteredDelegate, idxError);
+                              tEnteringRollback.countDown();
+                              idxExec.terminateFromRollback(() -> {
+                                idxCloseSawS2Exited.set(s2Exited.get());
+                                idxCloseRan.set(true);
+                              });
+                            }))));
+    try {
+      awaitLatch(tEnteringRollback, idxError);
+      awaitWaitingThread(tThread, idxError);
+      assertThat(idxCloseRan.get()).isFalse();
+      assertThat(s2Exited.get()).isFalse();
+      releaseS2.countDown();
+    } finally {
+      releaseS2.countDown();
+      joinQuietly(tThread);
+      Thread s2 = s2Ref.get();
+      if (s2 != null) {
+        joinQuietly(s2);
+      }
+    }
+    assertTerminated(tThread);
+    rethrowIfPresent(idxError);
+    Thread s2 = s2Ref.get();
+    assertThat(s2).isNotNull();
+    assertTerminated(s2);
+    assertThat(idxCloseRan.get()).isTrue();
+    assertThat(idxCloseSawS2Exited.get()).isTrue();
+  }
+
+  @Test
+  public void awaitDrainUninterruptibly_preservesInterruptAcrossMultipleParkIterations()
+      throws Exception {
+    // Two concurrent in-flight submitters (S1 and rescheduling carrier C1) with permitHeld ==
+    // false: foreign custom-scheduled virtual thread E parks (unmount #1), gets interrupted
+    // (iteration 2 clears interrupt into local flag and re-parks -> unmount #2), then C1 finishes
+    // and unparks E while S1 is still blocked (iteration 3 observes Thread.interrupted() == false
+    // and re-parks -> unmount #3, killing interrupted = Thread.interrupted() without sleeps).
+    ExecutorService carriers = newPool(1);
+    ExecutorService waiterPool = newPool(1);
+    AtomicInteger waiterRuns = new AtomicInteger();
+    CountDownLatch park1Done = new CountDownLatch(1);
+    CountDownLatch park2Done = new CountDownLatch(1);
+    CountDownLatch park3Done = new CountDownLatch(1);
+    Executor waiterScheduler =
+        r ->
+            waiterPool.execute(() -> {
+              int run = waiterRuns.incrementAndGet();
+              r.run();
+              switch (run) {
+                case 1 -> park1Done.countDown();
+                case 2 -> park2Done.countDown();
+                case 3 -> park3Done.countDown();
+                default -> {}
+              }
+            });
+    ThreadFactory waiterVtFactory = VirtualThreadSupport.taskThreadFactory(waiterScheduler);
+
+    AtomicInteger calls = new AtomicInteger();
+    CountDownLatch call1Entered = new CountDownLatch(1);
+    CountDownLatch call2Entered = new CountDownLatch(1);
+    CountDownLatch releaseCall1 = new CountDownLatch(1);
+    CountDownLatch releaseCall2 = new CountDownLatch(1);
+    CountDownLatch postHookRan = new CountDownLatch(1);
+    AtomicBoolean closeRan = new AtomicBoolean(false);
+    AtomicBoolean interruptPreserved = new AtomicBoolean(false);
+    AtomicReference<@Nullable Throwable> workerError = new AtomicReference<>();
+
+    SequentialExecutor exec =
+        new SequentialExecutor(r -> {
+          int call = calls.incrementAndGet();
+          if (call == 1) {
+            carriers.execute(() -> runCapturing(workerError, r::run));
+            call1Entered.countDown();
+            try {
+              assertThat(releaseCall1.await(5, SECONDS)).isTrue();
+            } catch (InterruptedException e) {
+              Thread.currentThread().interrupt();
+              workerError.compareAndSet(null, e);
+            }
+          } else if (call == 2) {
+            call2Entered.countDown();
+            try {
+              assertThat(releaseCall2.await(5, SECONDS)).isTrue();
+            } catch (InterruptedException e) {
+              Thread.currentThread().interrupt();
+              workerError.compareAndSet(null, e);
+            }
+          }
+        });
+
+    Thread submitter1 =
+        startDaemon(
+            workerError,
+            () ->
+                exec.execute(() -> {
+                  exec.execute(() -> {});
+                  exec.runAfterCurrentVirtualThread(postHookRan::countDown);
+                }));
+    Thread externalWaiter = null;
+    try {
+      awaitLatch(call1Entered, workerError);
+      awaitLatch(call2Entered, workerError);
+
+      externalWaiter =
+          waiterVtFactory.newThread(
+              () ->
+                  runCapturing(
+                      workerError,
+                      () -> {
+                        try {
+                          exec.terminateFromRollback(() -> closeRan.set(true));
+                          interruptPreserved.set(Thread.currentThread().isInterrupted());
+                        } finally {
+                          var _ = Thread.interrupted();
+                        }
+                      }));
+      externalWaiter.start();
+
+      // Unmount #1: externalWaiter registered drainWaiter and parked in iteration 1.
+      awaitLatch(park1Done, workerError);
+      // Interrupt while parked: iteration 2 clears the bit into its local interrupted flag and
+      // re-parks (unmount #2).
+      externalWaiter.interrupt();
+      awaitLatch(park2Done, workerError);
+      assertThat(externalWaiter.isInterrupted()).isFalse();
+
+      // Finish call #2 while call #1 is still blocked: unparks externalWaiter for iteration 3 with
+      // Thread.interrupted() == false, which re-parks (unmount #3) deterministically before S1
+      // exits.
+      releaseCall2.countDown();
+      awaitLatch(postHookRan, workerError);
+      awaitLatch(park3Done, workerError);
+      assertThat(closeRan.get()).isFalse();
+
+      releaseCall1.countDown();
+    } finally {
+      releaseCall2.countDown();
+      releaseCall1.countDown();
+      joinQuietly(submitter1);
+      if (externalWaiter != null) {
+        joinQuietly(externalWaiter);
+      }
+    }
+    rethrowIfPresent(workerError);
+    assertTerminated(submitter1);
+    assertTerminated(externalWaiter);
+    assertThat(closeRan.get()).isTrue();
+    assertThat(interruptPreserved.get()).isTrue();
+  }
+
+  @Test
+  public void terminateMethods_rejectNullArgumentsWithoutMutatingGate() {
+    SequentialExecutor executor = new SequentialExecutor(Runnable::run);
+    assertNullParam(
+        "attachmentClose", () -> executor.terminateFromLastVirtualThread(null, () -> {}));
+    assertNullParam("postHook", () -> executor.terminateFromLastVirtualThread(() -> {}, null));
+    assertNullParam("hook", () -> executor.runAfterCurrentVirtualThread(null));
+    assertNullParam("attachmentClose", () -> executor.terminateFromRollback(null));
+    // Gate must remain open because null validation ran before setting terminated = true.
+    AtomicBoolean ran = new AtomicBoolean(false);
+    assertThat(executor.tryExecuteCallbackTurn(() -> ran.set(true))).isTrue();
+    assertThat(ran.get()).isTrue();
+  }
+
+  private static void assertNullParam(String paramName, ThrowingRunnable action) {
+    NullPointerException npe = assertThrows(NullPointerException.class, action);
+    assertThat(npe).hasMessageThat().contains(paramName);
+  }
+
+  private static void runCapturing(
+      AtomicReference<@Nullable Throwable> errorRef, ThrowingRunnable action) {
+    try {
+      action.run();
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      errorRef.compareAndSet(null, e);
+    } catch (Throwable t) {
+      errorRef.compareAndSet(null, t);
+    }
+  }
+
+  private static Thread startDaemon(
+      AtomicReference<@Nullable Throwable> errorRef, ThrowingRunnable action) {
+    return Thread.ofPlatform().daemon(true).start(() -> runCapturing(errorRef, action));
+  }
+
+  private static void joinQuietly(Thread thread) {
+    Uninterruptibles.joinUninterruptibly(thread, Duration.ofSeconds(5));
+  }
+
+  private static void assertTerminated(Thread thread) {
+    assertThat(thread.isAlive()).isFalse();
+  }
+
+  private static void rethrowIfPresent(AtomicReference<@Nullable Throwable> errorRef) {
+    Throwable err = errorRef.get();
+    if (err != null) {
+      throw new AssertionError("Worker failed", err);
+    }
+  }
+
+  private static void awaitLatch(
+      CountDownLatch latch, AtomicReference<@Nullable Throwable> errorRef)
+      throws InterruptedException {
+    if (!latch.await(5, SECONDS)) {
+      rethrowIfPresent(errorRef);
+      assertThat(latch.getCount()).isEqualTo(0);
+    }
+  }
+
+  private static void awaitWaitingThread(
+      Thread thread, AtomicReference<@Nullable Throwable> errorRef) {
+    long startNanos = System.nanoTime();
+    long timeoutNanos = SECONDS.toNanos(5);
+    while (thread.isAlive() && (System.nanoTime() - startNanos) < timeoutNanos) {
+      if (thread.getState() == Thread.State.WAITING) {
+        return;
+      }
+      LockSupport.parkNanos(100_000L);
+    }
+    if (thread.getState() != Thread.State.WAITING) {
+      rethrowIfPresent(errorRef);
+    }
+    assertThat(thread.getState()).isEqualTo(Thread.State.WAITING);
   }
 }
