@@ -16,77 +16,109 @@
 
 package com.google.async.strands;
 
-import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static java.util.Objects.requireNonNull;
 
 import com.google.common.collect.Iterables;
-import com.google.common.util.concurrent.ListenableFuture;
-import com.google.common.util.concurrent.SettableFuture;
+import com.google.common.util.concurrent.Uninterruptibles;
+import com.google.errorprone.annotations.CanIgnoreReturnValue;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.Future;
-import java.util.stream.Gatherer;
 import java.util.stream.Stream;
 import org.jspecify.annotations.Nullable;
 
-/** Collection of methods for launching new nested scopes of Strands. */
+/** Entry points for starting execution trees, structured scopes, and strands. */
 public final class Strands {
 
-  /** Returns {@code true} if the calling thread is currently executing within a Strands scope. */
+  /**
+   * Returns {@code true} if the calling thread is currently executing within any Strands scope
+   * ({@code Open} or {@code Shutting Down}).
+   */
   public static boolean inScope() {
     return Scope.isBound();
   }
 
   /**
-   * Returns a {@link Strand} that is the result of the given {@link Task} executed in the current
-   * scope.
+   * Starts a managed-execution {@link Strand} in the current {@code Open} scope with default
+   * ({@code Unassigned}) scope-exit policy.
    *
-   * @throws IllegalStateException if called from outside the task passed to {@link #concurrent}
+   * @throws NullPointerException if {@code task} is {@code null}
+   * @throws IllegalStateException if called outside an {@code Open} Strands scope
    */
   public static <T extends @Nullable Object> Strand<T> async(Task<T, ? extends Throwable> task) {
-    return new AsyncStrand<T>(Scope.current(), task).start();
+    requireNonNull(task, "task");
+    Scope currentScope = Scope.currentOpen();
+    return new AsyncStrand<T>(
+            currentScope, task, ScopeExitPolicy.UNASSIGNED, /* uniformlyUndelivered= */ false)
+        .start();
   }
 
   /**
-   * Adapts the given {@link Future} into a {@link Strand} in the current scope.
+   * Starts a managed-execution {@link Strand} for {@code task} in the current {@code Open} scope
+   * preset to the {@code Await and Report} scope-exit policy.
    *
-   * <p>The returned {@link Strand} can be awaited directly (e.g. {@code toStrand(future).await()}
-   * or {@code toStrand(future).awaitResult()}) or composed with other {@link Strand} instances
-   * (e.g. via {@link #compose}).
-   *
-   * <p>NOTE: Strands has no ability to propagate context to futures. The caller is responsible for
-   * handling context propagation to futures, e.g. via the Executor the future was created with.
-   *
-   * @throws IllegalStateException if called from outside the task passed to {@link #concurrent}
+   * @throws NullPointerException if {@code task} is {@code null}
+   * @throws IllegalStateException if called outside an {@code Open} Strands scope
    */
-  public static <T extends @Nullable Object> Strand<T> toStrand(Future<T> future) {
-    return switch (future.state()) {
-      case Future.State.SUCCESS ->
-          new ImmediateSuccessfulStrand<T>(Scope.current(), future.resultNow());
-      case Future.State.CANCELLED ->
-          new ImmediateFailedStrand<T>(Scope.current(), new CancellationException());
-      case Future.State.FAILED ->
-          new ImmediateFailedStrand<T>(Scope.current(), future.exceptionNow());
-      default -> new AsyncStrand<T>(Scope.current(), new FutureTask<T>(future)).start();
-    };
+  @CanIgnoreReturnValue
+  public static Strand<@Nullable Void> launch(VoidTask<? extends Throwable> task) {
+    requireNonNull(task, "task");
+    Scope currentScope = Scope.currentOpen();
+    return new AsyncStrand<@Nullable Void>(
+            currentScope,
+            task.asTask(),
+            ScopeExitPolicy.AWAIT_AND_REPORT,
+            /* uniformlyUndelivered= */ false)
+        .start();
+  }
+
+  /**
+   * Adapts an external {@link Future} into a {@link Strand} owned by the current {@code Open} scope
+   * with default ({@code Unassigned}) scope-exit policy.
+   *
+   * @throws NullPointerException if {@code future} is {@code null}
+   * @throws IllegalStateException if called outside an {@code Open} Strands scope
+   */
+  public static <T extends @Nullable Object> Strand<T> toStrand(Future<? extends T> future) {
+    requireNonNull(future, "future");
+    Scope currentScope = Scope.currentOpen();
+    if (future.isDone()) {
+      // Assumes compliant Future semantics: once isDone() is true, get() completes immediately
+      // without blocking and without looping on InterruptedException once the interrupt flag is
+      // cleared (same contract as Guava Futures.getDone / Uninterruptibles.getUninterruptibly).
+      // Calling getUninterruptibly once avoids JDK Future.state()/exceptionNow(), which
+      // double-invoke get() on custom Futures, drop ExecutionException-carried suppressed
+      // exceptions, replace ExecutionException(null), and let direct unchecked throws escape.
+      try {
+        T value = Uninterruptibles.getUninterruptibly(future);
+        if (future.isCancelled()) {
+          return ImmediateStrand.failed(currentScope, new CancellationException());
+        }
+        return ImmediateStrand.succeeded(currentScope, value);
+      } catch (Throwable t) {
+        return ImmediateStrand.failed(currentScope, t);
+      }
+    }
+    return new AsyncStrand<T>(
+            currentScope,
+            new FutureTask<T>(future),
+            ScopeExitPolicy.UNASSIGNED,
+            /* uniformlyUndelivered= */ false)
+        .start();
   }
 
   /**
    * Returns a {@link BoundedComposer} that is used to compose one or more candidate {@code Strands}
    * into a single {@code Strand}.
-   *
-   * @throws IllegalArgumentException if no candidates are provided
-   * @throws IllegalStateException if called from outside the task passed to {@link #concurrent}
    */
+  @SafeVarargs
   public static <T extends @Nullable Object> BoundedComposer<T> compose(Strand<T>... candidates) {
-    return new BoundedComposer<T>(Scope.current(), candidates);
+    requireNonNull(candidates, "candidates");
+    return new BoundedComposer<T>(Scope.currentOpen(), candidates);
   }
 
   /**
    * Returns a {@link BoundedComposer} that is used to compose an {@link Iterable} of one or more
    * candidate {@code Strands} into a single {@code Strand}.
-   *
-   * @throws IllegalArgumentException if the iterable is empty
-   * @throws IllegalStateException if called from outside the task passed to {@link #concurrent}
    */
   public static <T extends @Nullable Object> BoundedComposer<T> compose(
       Iterable<Strand<T>> candidates) {
@@ -96,9 +128,6 @@ public final class Strands {
   /**
    * Returns a {@link BoundedComposer} that is used to compose a {@link Stream} of one or more
    * candidate {@code Strands} into a single {@code Strand}.
-   *
-   * @throws IllegalArgumentException if the stream is empty
-   * @throws IllegalStateException if called from outside the task passed to {@link #concurrent}
    */
   public static <T extends @Nullable Object> BoundedComposer<T> compose(
       Stream<Strand<T>> candidates) {
@@ -106,193 +135,80 @@ public final class Strands {
   }
 
   /**
-   * Creates a new scope of execution within the current scope and runs the given {@link Task} in
-   * that scope.
+   * Returns a builder for creating a {@link java.util.stream.Gatherer} that executes tasks
+   * concurrently using Strands.
+   */
+  public static FluentGatherer gather() {
+    return new FluentGatherer(Scope.currentOpen());
+  }
+
+  /**
+   * Opens an explicit lexical child scope synchronously on the calling virtual thread and executes
+   * {@code task} inside it.
    *
-   * @throws IllegalStateException if called from outside the task passed to {@link #concurrent}
-   * @throws InterruptedException if the current thread was interrupted while running the task
-   * @throws X if the task failed with an exception rather than returning a result
+   * @throws NullPointerException if {@code task} is {@code null}
+   * @throws IllegalStateException if called outside an {@code Open} Strands scope
+   * @throws FailedTaskException if an undelivered {@code Await and Report} child strand fails or
+   *     the calling thread is interrupted during normal-exit policy actions
+   * @throws X if {@code task} throws {@code X}
    */
   public static <T extends @Nullable Object, X extends Throwable> T scope(Task<T, X> task)
       throws X {
-    ExecutionContext context = Scope.current().context();
-    return Scope.<T, X>run(context, task);
+    return Scope.runInlineChild(task);
   }
 
   /**
-   * Returns a builder for creating a {@link Gatherer} that executes tasks concurrently using
-   * Strands.
+   * Starts a new isolated execution tree running {@code task} in its main top-level scope and
+   * returns its {@link StrandsFuture}.
    *
-   * <p>Note: The produced {@link Gatherer} cannot be used with parallel streams.
+   * <p>Inherits the enclosing scope's {@link Environment} if called in-scope, or resolves {@link
+   * Environment#defaultEnvironment()} otherwise.
    *
-   * <pre>{@code
-   * List<Result<Response>> results = requests.stream()
-   *     .gather(Strands.gather()
-   *         .concurrency(10)
-   *         .unordered()
-   *         .timeout(Duration.ofSeconds(10))
-   *         .map(req -> stub.call(req)))
-   *     .toList();
-   * }</pre>
+   * @throws NullPointerException if {@code task} is {@code null}
+   * @throws IllegalStateException if the resolved environment supplies a backing executor while the
+   *     unsafe parallel override is active
+   * @throws UnsupportedOperationException if custom virtual thread scheduling is required and
+   *     unavailable
    */
-  public static FluentGatherer gather() {
-    return new FluentGatherer(Scope.current());
-  }
-
-  /**
-   * Runs the given task in a new virtual thread that may execute concurrently to all other calls to
-   * {@link #concurrent}.
-   *
-   * <p>Within the given {@link Task}, any created {@code Strands} (virtual threads that return
-   * results to the caller) will be independent units of execution, but they will be coordinated
-   * such that only one Strand (virtual thread) will be running at a time, providing a "single
-   * execution" single-execution guarantee. Strands created within different calls to {@link
-   * #concurrent} do not have this single-execution guarantee.
-   *
-   * <p>Calls to {@link #concurrent} can be nested, which creates independent scopes of execution
-   * that depend on each other but do not share a single-execution guarantee.
-   *
-   * <p>{@link #concurrent} can be thought of starting a tree of execution of virtual threads
-   * (Strands) that have a single-execution guarantee. Each call to {@link #concurrent} starts a new
-   * independent tree.
-   *
-   * <p>If an exception escapes {@code task}, the returned {@link ListenableFuture} fails with that
-   * exception (unwrapping {@link FailedTaskException} if thrown by a child {@link Strand}).
-   * Cancelling the returned {@link ListenableFuture} (via either {@code cancel(true)} or {@code
-   * cancel(false)}) interrupts the root virtual thread and cancels all child Strands in the scope.
-   *
-   * <p>Note that an unhandled {@link CancellationException} escaping {@code task} (for example,
-   * from awaiting a cancelled child {@link Strand}) is treated as a task failure rather than a
-   * cancelled result {@link Future}: the returned {@link ListenableFuture} fails with that
-   * exception and is only marked {@link Future#isCancelled() cancelled} when {@link
-   * Future#cancel(boolean)} is called on it directly.
-   *
-   * <p>This method uses an implicit {@link Environment}: if the caller already has one active, it
-   * uses that, otherwise it uses the default runtime environment. See {@link Environment} for how
-   * that default is resolved.
-   *
-   * @param task the code to execute in a new virtual thread, starting a new tree of virtual threads
-   *     that shares a single-execution guarantee. The task will be executed concurrently to the
-   *     caller
-   * @return the result of running the task, as a {@link ListenableFuture}, since the task will
-   *     execute concurrently to the caller
-   * @param <T> the type of the return value of the task
-   */
-  public static <T extends @Nullable Object> ListenableFuture<T> concurrent(
+  public static <T extends @Nullable Object> StrandsFuture<T> concurrent(
       Task<T, ? extends Throwable> task) {
     return concurrent(null, task);
   }
 
   /**
-   * Runs the given task in a new virtual thread that may execute concurrently to all other calls to
-   * {@link #concurrent}.
+   * Starts a new isolated execution tree running {@code task} in its main top-level scope using
+   * {@code environment} (or inheriting/defaulting if {@code null}) and returns its {@link
+   * StrandsFuture}.
    *
-   * <p>Within the given task, any created {@code Strands} (virtual threads that return results to
-   * the caller) will be independent units of execution, but they will be coordinated such that only
-   * one Strand (virtual thread) will be running at a time, providing a "single execution"
-   * single-execution guarantee. Strands created within different calls to {@link #concurrent} do
-   * not have this single-execution guarantee.
-   *
-   * <p>Calls to {@link #concurrent} can be nested, which creates independent scopes of execution
-   * that depend on each other but do not share a single-execution guarantee.
-   *
-   * <p>{@link #concurrent} can be thought of starting a tree of execution of virtual threads
-   * (Strands) that have a single-execution guarantee. Each call to {@link #concurrent} starts a new
-   * independent tree.
-   *
-   * <p>If an exception escapes {@code task}, the returned {@link ListenableFuture} fails with that
-   * exception (unwrapping {@link FailedTaskException} if thrown by a child {@link Strand}).
-   * Cancelling the returned {@link ListenableFuture} (via either {@code cancel(true)} or {@code
-   * cancel(false)}) interrupts the root virtual thread and cancels all child Strands in the scope.
-   *
-   * <p>Note that an unhandled {@link CancellationException} escaping {@code task} (for example,
-   * from awaiting a cancelled child {@link Strand}) is treated as a task failure rather than a
-   * cancelled result {@link Future}: the returned {@link ListenableFuture} fails with that
-   * exception and is only marked {@link Future#isCancelled() cancelled} when {@link
-   * Future#cancel(boolean)} is called on it directly.
-   *
-   * <p>This method uses an explicit {@link Environment}, which allows the caller to specify
-   * framework behavior for this tree of virtual threads instead of inheriting that behavior from
-   * the caller or the runtime environment.
-   *
-   * @param environment the explicit {@link Environment} to use.
-   * @param task the code to execute in a new virtual thread, starting a new tree of virtual threads
-   *     that shares a single-execution guarantee. The task will be executed concurrently to the
-   *     caller.
-   * @return the result of running the task, as a {@link ListenableFuture}, since the task will
-   *     execute concurrently to the caller.
-   * @param <T> the type of the return value.
+   * @throws NullPointerException if {@code task} is {@code null}
+   * @throws IllegalStateException if the resolved environment supplies a backing executor while the
+   *     unsafe parallel override is active
+   * @throws UnsupportedOperationException if custom virtual thread scheduling is required and
+   *     unavailable
    */
-  @SuppressWarnings("Interruption") // Intentionally interrupting the virtual thread.
-  public static <T extends @Nullable Object> ListenableFuture<T> concurrent(
+  public static <T extends @Nullable Object> StrandsFuture<T> concurrent(
       @Nullable Environment environment, Task<T, ? extends Throwable> task) {
-    VirtualThreadFactory virtualThreadFactory = VirtualThreadFactory.task();
-
-    ExecutionContext context =
-        switch (environment) {
-          case null ->
-              Scope.isBound()
-                  ? Scope.current().context().withTaskThreadFactory(virtualThreadFactory)
-                  : ExecutionContext.create(virtualThreadFactory, DefaultEnvironment.get());
-          default -> ExecutionContext.create(virtualThreadFactory, environment);
-        };
-
-    SettableFuture<T> result = SettableFuture.create();
-    Runnable runnable =
-        () -> {
-          try {
-            result.set(Scope.run(context, task));
-          } catch (Throwable e) {
-            if (e instanceof InterruptedException) {
-              Thread.currentThread().interrupt(); // Restore the interrupted status
-            }
-            Throwable cause = e instanceof FailedTaskException x ? requireNonNull(x.getCause()) : e;
-            // All unhandled exceptions escaping the root task (including an unhandled
-            // CancellationException from awaiting a cancelled child Strand or upstream Future)
-            // represent a failure of the graph and are reported via setException(cause), preserving
-            // the original exception instance, message, and stack trace. The root ListenableFuture
-            // only transitions to isCancelled() == true when Future.cancel(...) is called on it
-            // directly by an external caller.
-            result.setException(cause);
-          }
-        };
-    if (context.contextPropagationOperator() != null) {
-      runnable = context.contextPropagationOperator().apply(runnable);
-    }
-
-    // Create a new virtual thread
-    // WARNING: this is a potential platform thread boundary, ensure anything crossing the
-    // boundary has appropriate memory consistency
-    Thread vt = virtualThreadFactory.newVirtualThread(runnable);
-
-    result.addListener(
-        () -> {
-          if (result.isCancelled()) {
-            // Unconditionally interrupt the root virtual thread whenever the returned Future is
-            // cancelled (regardless of whether cancel(true) or cancel(false) was called). Because
-            // vt is started immediately and virtual thread interruption is Strands' only mechanism
-            // for cooperative scope cancellation, skipping interruption on cancel(false) would
-            // leave the entire Strands scope and its child virtual threads running in the
-            // background as an orphaned tree after result already reported itself as done.
-            vt.interrupt();
-          }
-        },
-        directExecutor());
-    vt.start();
-    return result;
+    requireNonNull(task, "task");
+    Environment resolved =
+        environment != null
+            ? environment
+            : (Scope.isBound()
+                ? Scope.current().context().environment()
+                : Environment.defaultEnvironment());
+    ExecutionContext context = ExecutionContext.createForNewTree(resolved);
+    return context.launchInitialTopLevelScope(task);
   }
 
-  /** Converts a {@link Stream} of {@link Strand} to an array of {@link Strand}. */
-  @SuppressWarnings("unchecked") // Cast is safe.
+  // Generic array creation via Strand.class; elements are exclusively Strand<T>.
+  @SuppressWarnings("unchecked")
+  private static <T extends @Nullable Object> Strand<T>[] toArray(Iterable<Strand<T>> candidates) {
+    return Iterables.toArray(candidates, Strand.class);
+  }
+
+  // Generic array creation via Strand[]::new; elements are exclusively Strand<T>.
+  @SuppressWarnings("unchecked")
   private static <T extends @Nullable Object> Strand<T>[] toArray(Stream<Strand<T>> candidates) {
-    return candidates.<Strand<T>>toArray(size -> (Strand<T>[]) new Strand<?>[size]);
-  }
-
-  /** Converts an {@link Iterable} of {@link Strand} to an array of {@link Strand}. */
-  @SuppressWarnings("unchecked") // Cast is safe.
-  private static final <T extends @Nullable Object> Strand<T>[] toArray(
-      Iterable<Strand<T>> iterable) {
-    return (Strand<T>[]) Iterables.toArray(iterable, Strand.class);
+    return candidates.toArray(Strand[]::new);
   }
 
   private Strands() {}

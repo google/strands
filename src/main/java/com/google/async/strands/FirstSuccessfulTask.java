@@ -36,22 +36,23 @@ final class FirstSuccessfulTask<T extends @Nullable Object>
     implements AsyncStrand.CancellableTask<T, Throwable> {
 
   private static final VarHandle SUCCESS_HANDLE;
-  private static final VarHandle FAILURE_HANDLE;
 
   static {
     try {
       Lookup lookup = MethodHandles.lookup();
       SUCCESS_HANDLE = lookup.findVarHandle(FirstSuccessfulTask.class, "success", boolean.class);
-      FAILURE_HANDLE = lookup.findVarHandle(FirstSuccessfulTask.class, "failure", Throwable.class);
     } catch (ReflectiveOperationException e) {
       throw new ExceptionInInitializerError(e);
     }
   }
 
   private final Strand<T>[] candidates;
+  private volatile @Nullable AsyncStrand<?> owner;
+  private volatile boolean finished;
+  private volatile boolean cancelled;
   private volatile boolean success;
+  private volatile @Nullable Strand<T> winner;
   private volatile @Nullable T result;
-  private volatile @Nullable Throwable failure;
 
   FirstSuccessfulTask(Strand<T>... candidates) {
     checkArgument(candidates.length > 0, "At least one candidate must be provided");
@@ -61,71 +62,137 @@ final class FirstSuccessfulTask<T extends @Nullable Object>
   @Override
   public T run() throws Throwable {
     AtomicInteger pendingCount = new AtomicInteger(candidates.length);
+    AtomicInteger firstFailureIndex = new AtomicInteger(-1);
+    @Nullable Throwable[] failures = new @Nullable Throwable[candidates.length];
     CountDownLatch latch = new CountDownLatch(1);
+    AbstractStrand.@Nullable ListenerRegistration[] registrations =
+        new AbstractStrand.@Nullable ListenerRegistration[candidates.length];
 
-    process:
-    for (Strand<T> candidate : candidates) {
-      AbstractStrand<T> strand = (AbstractStrand<T>) candidate;
-      @SuppressWarnings({
-        "nullness", // compareAndSet accepts null and guarantees failure is non-null.
-        "ReferenceEquality" // Reference check to avoid trying to suppress a failure with itself.
-      })
-      ThreadSafeRunnable onComplete =
-          () -> {
-            Result<T> result = requireNonNull(strand.result());
-            if (result.isOk()) {
-              if (SUCCESS_HANDLE.compareAndSet(this, false, true)) {
-                this.result = result.value();
-                latch.countDown(); // We have a result, release everything.
+    try {
+      process:
+      for (int i = 0; i < candidates.length; i++) {
+        int index = i;
+        AbstractStrand<T> strand = (AbstractStrand<T>) candidates[i];
+        ThreadSafeRunnable onComplete =
+            () -> {
+              if (finished) {
                 return;
               }
-            } else {
-              Throwable failure = requireNonNull(result.failure());
-              if (!FAILURE_HANDLE.compareAndSet(this, null, failure) && this.failure != failure) {
-                // First failure was already captured, just add this as suppressed.
-                this.failure.addSuppressed(failure);
+              Result<T> outcome = requireNonNull(strand.terminalResult());
+              if (outcome.isOk()) {
+                if (SUCCESS_HANDLE.compareAndSet(this, false, true)) {
+                  this.winner = strand;
+                  this.result = outcome.value();
+                  finished = true;
+                  latch.countDown(); // We have a result, release everything.
+                }
+                return;
+              } else {
+                failures[index] = requireNonNull(outcome.failure());
+                firstFailureIndex.compareAndSet(-1, index);
               }
-            }
-            if (pendingCount.decrementAndGet() == 0) {
-              latch.countDown(); // Mark this candidate as done.
-            }
-          };
-      switch (strand.state()) {
-        case SUCCEEDED -> {
-          onComplete.run();
-          break process;
-        }
-        case FAILED, CANCELLED, TIMEOUT, INTERRUPTED -> {
-          onComplete.run();
-          continue;
-        }
-        default -> {
-          if (!strand.pushCallback(onComplete)) {
-            // Race condition where the strand completed between the switch statement and now.
+              if (pendingCount.decrementAndGet() == 0) {
+                latch.countDown(); // Mark this candidate as done.
+              }
+            };
+        switch (strand.state()) {
+          case SUCCEEDED -> {
             onComplete.run();
+            break process;
+          }
+          case FAILED, CANCELLED, TIMED_OUT, SCOPE_SHUTDOWN -> {
+            onComplete.run();
+            continue;
+          }
+          default -> {
+            AbstractStrand.ListenerRegistration reg = strand.registerListener(onComplete);
+            if (reg == null) {
+              // Race condition where the strand completed between the switch statement and now.
+              onComplete.run();
+              if (finished) {
+                break process;
+              }
+            } else {
+              registrations[index] = reg;
+            }
           }
         }
       }
-    }
-    // Wait for one candidate to complete successfully or all to fail.
-    try {
+      // Wait for one candidate to complete successfully or all to fail.
       latch.await();
+      if (!((AbstractStrand<T>) candidates[0]).scope().isOpen()) {
+        AsyncStrand<?> ownerStrand = this.owner;
+        if (ownerStrand != null) {
+          var _ = ownerStrand.initiateScopeShutdown();
+        }
+        throw new InterruptedException();
+      }
+      if (cancelled) {
+        throw new InterruptedException();
+      }
     } catch (InterruptedException e) {
-      // The current thread was interrupted (NOT the candidate threads) while waiting. Cancel the
-      // candidates since they're no longer needed then propagate.
+      // The current thread was interrupted (NOT the candidate threads) while waiting. Detach
+      // listeners in finally so cancelled/shutdown candidates stay undelivered for Scope Part 2
+      // Disposition; AsyncStrand invokes cancel(stopState) with the exact early-termination cause.
       Thread.currentThread().interrupt(); // Restore the interrupted status
-      cancel();
       throw e;
+    } finally {
+      finished = true;
+      closeRegistrations(registrations);
     }
     if (success) {
-      cancel();
+      Strand<T> winningCandidate = requireNonNull(winner);
+      ((AbstractStrand<T>) winningCandidate).markOutcomeDelivered();
+      for (Strand<T> candidate : candidates) {
+        if (candidate != winningCandidate) {
+          candidate.cancel();
+        }
+      }
       return (T) result;
     }
-    throw requireNonNull(failure);
+    for (Strand<T> candidate : candidates) {
+      ((AbstractStrand<T>) candidate).markOutcomeDelivered();
+    }
+    int primaryIdx = firstFailureIndex.get();
+    Throwable primary = requireNonNull(failures[primaryIdx]);
+    for (int i = 0; i < failures.length; i++) {
+      if (i != primaryIdx && failures[i] != null) {
+        Exceptions.addSuppressedSafe(primary, requireNonNull(failures[i]));
+      }
+    }
+    throw primary;
+  }
+
+  private static void closeRegistrations(
+      AbstractStrand.@Nullable ListenerRegistration[] registrations) {
+    for (int i = 0; i < registrations.length; i++) {
+      AbstractStrand.ListenerRegistration reg = registrations[i];
+      if (reg != null) {
+        reg.close();
+        registrations[i] = null;
+      }
+    }
+  }
+
+  @Override
+  public void bindOwner(AsyncStrand<?> owner) {
+    this.owner = owner;
   }
 
   @Override
   public void cancel() {
+    cancel(Strand.State.CANCELLED);
+  }
+
+  @Override
+  public void cancel(Strand.State stopState) {
+    cancelled = true;
+    finished = true;
+    if (stopState == Strand.State.SCOPE_SHUTDOWN) {
+      // Owning Scope Shutdown interrupts same-Scope candidates directly into SCOPE_SHUTDOWN and
+      // preserves pre-shutdown FAILED outcomes for Scope Part 2 Disposition ([COMP-RULES-1.2]).
+      return;
+    }
     for (Strand<T> candidate : candidates) {
       candidate.cancel();
     }

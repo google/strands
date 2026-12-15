@@ -17,11 +17,13 @@
 package com.google.async.strands;
 
 import static java.util.Objects.requireNonNull;
+import static java.util.concurrent.TimeUnit.NANOSECONDS;
 
 import com.google.async.strands.Gatherers.Pusher;
 import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.Queue;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.Semaphore;
 import java.util.stream.Gatherer;
 import org.jspecify.annotations.Nullable;
@@ -66,6 +68,7 @@ final class OrderedGatherer<
   private final Queue<Strand<V>> buffer;
   private final Transform<? super T, ? extends V, ? extends Throwable> mapper;
   private final Gatherers.Pusher<V, R> pusher;
+  private boolean cancelled;
 
   private OrderedGatherer(
       FluentGatherer.Options options,
@@ -89,7 +92,7 @@ final class OrderedGatherer<
    * @return false if the downstream is rejecting further elements.
    */
   boolean integrate(T element, Gatherer.Downstream<? super R> downstream) {
-    if (downstream.isRejecting()) {
+    if (cancelled || downstream.isRejecting()) {
       cancelAll();
       return false;
     }
@@ -104,26 +107,31 @@ final class OrderedGatherer<
               } finally {
                 concurrency.release();
               }
-            });
+            },
+            ScopeExitPolicy.CANCEL_AND_DISCARD,
+            /* uniformlyUndelivered= */ false);
+    try {
+      strand.start();
+    } catch (Throwable t) {
+      cancelAll();
+      throw t;
+    }
     buffer.add(strand);
-    strand.start();
 
     if (!timeout.isZero()) {
-      // If there's a timeout, start a new framework internal thread to handle timing out the
-      // strand. We use a framework internal thread here to avoid tasks blocking actual timeout
-      // handling. This is safe as this logic doesn't affect data sharing within the scope.
-      scope.startFrameworkInternalThread(
-          () -> {
-            try {
-              Thread.sleep(timeout);
-            } catch (InterruptedException e) {
-              Thread.currentThread().interrupt(); // Reset the interrupted status.
-            } finally {
-              // Note: We can unconditionally attempt this transition because in the case where
-              // the thread was joined successfully, this is guaranteed to have no effect.
-              strand.timeout();
-            }
-          });
+      ScheduledFuture<?> timer =
+          DeadlineTimers.schedule(
+              () -> {
+                var _ = strand.initiateTimeoutFromTimer();
+              },
+              NANOSECONDS.convert(timeout));
+      if (strand.registerListener(
+              () -> {
+                var _ = timer.cancel(false);
+              })
+          == null) {
+        var _ = timer.cancel(false);
+      }
     }
     return buffer.size() < capacity || flush(1, downstream);
   }
@@ -136,6 +144,10 @@ final class OrderedGatherer<
    * @param downstream the downstream to push the results to
    */
   void finish(Gatherer.Downstream<? super R> downstream) {
+    if (cancelled || downstream.isRejecting()) {
+      cancelAll();
+      return;
+    }
     var _ = flush(Long.MAX_VALUE, downstream);
   }
 
@@ -147,11 +159,17 @@ final class OrderedGatherer<
    * @return false if the downstream is rejecting further elements.
    */
   private boolean flush(long atLeastN, Gatherer.Downstream<? super R> downstream) {
+    if (cancelled || downstream.isRejecting()) {
+      cancelAll();
+      return false;
+    }
     while (!buffer.isEmpty()
-        && (atLeastN > 0 || requireNonNull(buffer.peek()).state().isComplete)) {
-      Strand<V> oldest = requireNonNull(buffer.poll());
+        && (atLeastN > 0 || requireNonNull(buffer.peek()).state().isTerminal())) {
+      Strand<V> oldest = requireNonNull(buffer.peek());
       try {
-        if (!pusher.push(oldest.awaitResult(), downstream)) {
+        Result<V> res = oldest.awaitResult();
+        var _ = buffer.poll();
+        if (!pusher.push(res, downstream)) {
           cancelAll();
           return false;
         }
@@ -159,8 +177,7 @@ final class OrderedGatherer<
         Thread.currentThread().interrupt();
         cancelAll();
         return false;
-      } catch (FailedTaskException e) {
-        // Only thrown in fail-fast mode, just cancel and propagate.
+      } catch (RuntimeException | Error e) {
         cancelAll();
         throw e;
       }
@@ -171,6 +188,7 @@ final class OrderedGatherer<
 
   /** Cancels all active strands and clears the buffer. */
   private void cancelAll() {
+    cancelled = true;
     while (!buffer.isEmpty()) {
       requireNonNull(buffer.poll()).cancel();
     }
