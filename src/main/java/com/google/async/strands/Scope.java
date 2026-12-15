@@ -182,7 +182,7 @@ final class Scope implements AutoCloseable {
           }
         };
     try {
-      thread = VirtualThreadFactory.framework().newVirtualThread(scopedTask);
+      thread = VirtualThreadFactory.newFrameworkVirtualThread(scopedTask);
       flock.register(thread);
       thread.start();
     } catch (Throwable t) {
