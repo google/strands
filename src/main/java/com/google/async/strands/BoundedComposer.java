@@ -76,19 +76,27 @@ public final class BoundedComposer<T extends @Nullable Object> {
   public final Strand<T> firstSuccessful() {
     checkState(!consumed, "this composer has already been consumed");
     checkState(
-        Scope.current() == scope, "called from outside the scope that created this composer");
+        Scope.currentOpen() == scope, "called from outside the scope that created this composer");
     consumed = true;
     for (Strand<T> candidate : candidates) {
-      Result<T> result = ((AbstractStrand<T>) candidate).result();
+      Result<T> result = ((AbstractStrand<T>) candidate).terminalResult();
       if (result != null && result.isOk()) {
-        // A candidate already succeeded, cancel everything and return the result.
+        // A candidate already succeeded; deliver it, cancel the others, and return the result.
+        ((AbstractStrand<T>) candidate).markOutcomeDelivered();
         for (Strand<T> toCancel : candidates) {
-          toCancel.cancel();
+          if (toCancel != candidate) {
+            toCancel.cancel();
+          }
         }
-        return new ImmediateSuccessfulStrand<>(scope, result.value());
+        return ImmediateStrand.succeeded(scope, result.value());
       }
     }
-    return new AsyncStrand<T>(scope, new FirstSuccessfulTask<T>(candidates)).start();
+    return new AsyncStrand<T>(
+            scope,
+            new FirstSuccessfulTask<T>(candidates),
+            ScopeExitPolicy.UNASSIGNED,
+            /* uniformlyUndelivered= */ false)
+        .start();
   }
 
   /**
@@ -109,30 +117,42 @@ public final class BoundedComposer<T extends @Nullable Object> {
   public final Strand<Stream<T>> allSuccessful() {
     checkState(!consumed, "this composer has already been consumed");
     checkState(
-        Scope.current() == scope, "called from outside the scope that created this composer");
+        Scope.currentOpen() == scope, "called from outside the scope that created this composer");
     consumed = true;
     boolean complete = true;
     for (Strand<T> candidate : candidates) {
-      Result<T> result = ((AbstractStrand<T>) candidate).result();
+      Result<T> result = ((AbstractStrand<T>) candidate).terminalResult();
       if (result == null) {
         complete = false;
         continue;
       }
       if (result.isFailed()) {
-        // A candidate already failed, cancel everything and return the failure.
+        // A candidate already failed; deliver it, cancel the others, and return the failure.
+        ((AbstractStrand<T>) candidate).markOutcomeDelivered();
         for (Strand<T> toCancel : candidates) {
-          toCancel.cancel();
+          if (toCancel != candidate) {
+            toCancel.cancel();
+          }
         }
-        return new ImmediateFailedStrand<>(scope, result.failure());
+        return ImmediateStrand.failed(scope, result.failure());
       }
     }
     if (complete) {
-      // All candidates already completed successfully.
-      return new ImmediateSuccessfulStrand<>(
+      // All candidates already completed successfully; mark all outcomes delivered eagerly.
+      for (Strand<T> candidate : candidates) {
+        ((AbstractStrand<T>) candidate).markOutcomeDelivered();
+      }
+      return ImmediateStrand.succeeded(
           scope,
-          stream(candidates).map(s -> requireNonNull(((AbstractStrand<T>) s).result()).value()));
+          stream(candidates)
+              .<T>map(s -> requireNonNull(((AbstractStrand<T>) s).terminalResult()).value()));
     }
-    return new AsyncStrand<Stream<T>>(scope, new AllSuccessfulTask<T>(candidates)).start();
+    return new AsyncStrand<Stream<T>>(
+            scope,
+            new AllSuccessfulTask<T>(candidates),
+            ScopeExitPolicy.UNASSIGNED,
+            /* uniformlyUndelivered= */ false)
+        .start();
   }
 
   /**
@@ -152,22 +172,31 @@ public final class BoundedComposer<T extends @Nullable Object> {
   public final Strand<Stream<Result<T>>> allCompleted() {
     checkState(!consumed, "this composer has already been consumed");
     checkState(
-        Scope.current() == scope, "called from outside the scope that created this composer");
+        Scope.currentOpen() == scope, "called from outside the scope that created this composer");
     consumed = true;
     boolean complete = true;
     for (Strand<T> candidate : candidates) {
-      Result<T> result = ((AbstractStrand<T>) candidate).result();
+      Result<T> result = ((AbstractStrand<T>) candidate).terminalResult();
       if (result == null) {
         complete = false;
         break;
       }
     }
     if (complete) {
-      // All candidates already completed.
-      return new ImmediateSuccessfulStrand<>(
+      // All candidates already completed; mark all outcomes delivered eagerly.
+      for (Strand<T> candidate : candidates) {
+        ((AbstractStrand<T>) candidate).markOutcomeDelivered();
+      }
+      return ImmediateStrand.succeeded(
           scope,
-          stream(candidates).<Result<T>>map(s -> requireNonNull(((AbstractStrand<T>) s).result())));
+          stream(candidates)
+              .<Result<T>>map(s -> requireNonNull(((AbstractStrand<T>) s).terminalResult())));
     }
-    return new AsyncStrand<Stream<Result<T>>>(scope, new AllCompletedTask<T>(candidates)).start();
+    return new AsyncStrand<Stream<Result<T>>>(
+            scope,
+            new AllCompletedTask<T>(candidates),
+            ScopeExitPolicy.UNASSIGNED,
+            /* uniformlyUndelivered= */ false)
+        .start();
   }
 }

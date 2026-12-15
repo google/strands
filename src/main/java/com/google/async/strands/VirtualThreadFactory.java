@@ -20,43 +20,86 @@ import static com.google.common.base.Preconditions.checkState;
 import static java.util.Objects.requireNonNull;
 
 import com.google.errorprone.annotations.ThreadSafe;
-import com.google.errorprone.annotations.concurrent.GuardedBy;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.atomic.AtomicReference;
+import org.jspecify.annotations.Nullable;
 
 /**
- * A thread-safe factory for creating virtual threads that is shared by all Strands calls within a
- * single {@link Strands#concurrent} call.
+ * A thread-safe factory for creating the task virtual threads shared by all Strands calls within a
+ * single execution tree, plus a static entry point for framework internal virtual threads.
+ *
+ * <p>Virtual threads created by this class do not inherit {@link InheritableThreadLocal} values or
+ * the spawning thread's context class loader (defaulting TCCL to the system class loader,
+ * consistent with {@code [ENV-CTX-1]}); callers needing custom class loader or ambient state
+ * propagation should configure a {@link ContextPropagationOperator}.
  */
 @ThreadSafe
 final class VirtualThreadFactory {
 
+  // Created on first use rather than in a static initializer. Where custom virtual-thread
+  // scheduling is unavailable, creating the underlying factory throws an actionable
+  // UnsupportedOperationException; from a static initializer that would instead poison this whole
+  // class, and every later use (including task()) would fail with NoClassDefFoundError.
+  private static final AtomicReference<@Nullable ThreadFactory> frameworkThreadFactory =
+      new AtomicReference<>();
+
   /**
-   * Returns a {@link VirtualThreadFactory} that can be used to create virtual threads that are
-   * executed by the framework and unbound from any single execution guarantee.
+   * Constructs a new <i>unstarted</i> virtual thread for framework internal support work. Such
+   * threads are scheduled independently of any execution tree and are not bound to its
+   * single-execution guarantee.
    *
-   * <p>Threads provided by this factory <b>must not</b> ever be used to execute tasks submitted to
-   * Strands, rather only internal support tasks.
+   * @throws IllegalStateException if the created thread is not actually virtual or if it is
+   *     already started
    */
-  static VirtualThreadFactory framework() {
-    return framework;
+  static Thread newFrameworkVirtualThread(Runnable runnable) {
+    requireNonNull(runnable, "runnable");
+    ThreadFactory factory = frameworkThreadFactory.get();
+    if (factory == null) {
+      // All framework threads share the winning factory, and with it one thread-name sequence.
+      ThreadFactory created = VirtualThreadSupport.frameworkThreadFactory();
+      factory =
+          frameworkThreadFactory.compareAndSet(null, created)
+              ? created
+              : requireNonNull(frameworkThreadFactory.get());
+    }
+    return newVirtualThread(factory, runnable);
   }
 
-  private static final VirtualThreadFactory framework =
-      new VirtualThreadFactory(VirtualThreadSupport.frameworkThreadFactory());
+  /** Returns a {@link VirtualThreadFactory} for tasks backed by the default carrier pool. */
+  static VirtualThreadFactory task() {
+    return taskForBackingExecutor(/* customBackingExecutor= */ null);
+  }
 
   /**
-   * Returns a {@link VirtualThreadFactory} that can be used to create virtual threads that execute
-   * tasks for Strands.
+   * Returns a {@link VirtualThreadFactory} for tasks backed by {@code customBackingExecutor} (or
+   * the default carrier pool when {@code null}).
    */
-  static VirtualThreadFactory task() {
-    return new VirtualThreadFactory(VirtualThreadSupport.taskThreadFactory());
+  static VirtualThreadFactory taskForBackingExecutor(@Nullable Executor customBackingExecutor) {
+    SequentialExecutor scheduler = VirtualThreadSupport.createTaskScheduler(customBackingExecutor);
+    return new VirtualThreadFactory(VirtualThreadSupport.taskThreadFactory(scheduler), scheduler);
   }
 
-  @GuardedBy("this")
+  @SuppressWarnings("ThreadSafe") // Thread.Builder.OfVirtual.factory() is thread-safe per JDK spec.
   private final ThreadFactory threadFactory;
 
-  private VirtualThreadFactory(ThreadFactory threadFactory) {
+  private final SequentialExecutor scheduler;
+
+  private VirtualThreadFactory(ThreadFactory threadFactory, SequentialExecutor scheduler) {
     this.threadFactory = threadFactory;
+    this.scheduler = scheduler;
+  }
+
+  /**
+   * Returns the execution tree's {@link SequentialExecutor}, shared by every virtual thread created
+   * by this factory.
+   *
+   * <p>Under normal custom virtual-thread scheduling, virtual threads mount on this executor; when
+   * {@link VirtualThreadSupport#ALLOW_UNSAFE} is enabled, virtual threads run on the JDK default
+   * scheduler while this executor remains the coordination/lifecycle handle.
+   */
+  SequentialExecutor scheduler() {
+    return scheduler;
   }
 
   /**
@@ -65,7 +108,11 @@ final class VirtualThreadFactory {
    * @throws IllegalStateException if the returned thread is not actually virtual or if it is
    *     already started
    */
-  final synchronized Thread newVirtualThread(Runnable runnable) {
+  Thread newVirtualThread(Runnable runnable) {
+    return newVirtualThread(threadFactory, runnable);
+  }
+
+  private static Thread newVirtualThread(ThreadFactory threadFactory, Runnable runnable) {
     Thread thread = requireNonNull(threadFactory.newThread(runnable));
     checkState(
         thread.isVirtual(),

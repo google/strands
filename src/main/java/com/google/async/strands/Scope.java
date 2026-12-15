@@ -17,44 +17,69 @@
 package com.google.async.strands;
 
 import static com.google.common.base.Preconditions.checkState;
-import static java.util.concurrent.TimeUnit.MINUTES;
+import static java.util.Objects.requireNonNull;
 
-import com.google.common.flogger.GoogleLogger;
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
 import com.google.errorprone.annotations.ThreadSafe;
-import java.util.Objects;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Iterator;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.locks.LockSupport;
 import org.jspecify.annotations.Nullable;
 
 /**
- * Represents a point in execution flow where execution can split into separate Strands and be
- * awaited on.
+ * Structured concurrency unit owning child scopes, strands, and managed execution virtual threads.
  *
- * <p>This is the fundamental unit of structured concurrency in Strands. Using this class, you may
- * start parallel branches of work (Strands, each its own virtual thread) that have well-defined
- * semantics over what happens if a Strand in the group fails, or completes early, or any number of
- * execution timing behaviors. As each Strand executes within a call to {@link Strands#concurrent},
- * they have a single-execution guarantee between each other such that only one will execute at a
- * time, allowing straightforward sharing of mutable data and reasoning around execution logic.
+ * <p>Uses a lazy open/closed {@code flockOrState} field and an inline {@link VarHandle} spin-gate
+ * so child-free scopes (including every strand's implicit child scope) allocate zero {@link
+ * ScopeThreadFlock} or collection state.
  */
 @ThreadSafe
-final class Scope implements AutoCloseable {
+final class Scope {
 
-  private static final GoogleLogger logger = GoogleLogger.forEnclosingClass();
+  static final ScopedValue<Scope> CURRENT_SCOPE = ScopedValue.newInstance();
+
+  private static final Object OPEN_NO_FLOCK = new Object();
+  // Scope only gates admission (Open vs. CLOSED). External/semantic Shutting Down vs. Terminated
+  // visibility is governed by ScopedValue.CURRENT_SCOPE unbinding (child scopes) and
+  // StrandsFutureImpl termination (top-level scopes), while setting CLOSED at shutdown severs
+  // Scope's reference to ScopeThreadFlock immediately so retained ScopeHandles/Strands never pin
+  // the flock or its owner Thread.
+  private static final Object CLOSED = new Object();
+
+  private static final VarHandle GATE_LOCKED_HANDLE;
+
+  static {
+    try {
+      GATE_LOCKED_HANDLE =
+          MethodHandles.lookup().findVarHandle(Scope.class, "gateLocked", boolean.class);
+    } catch (ReflectiveOperationException e) {
+      throw new ExceptionInInitializerError(e);
+    }
+  }
+
+  private record ShutdownSnapshot(
+      @Nullable ScopeThreadFlock flock, @Nullable Set<AbstractStrand<?>> strands) {}
 
   /**
-   * The {@link ScopedValue} holding the current {@link Scope} for the thread.
-   *
-   * <p>Propagated explicitly to child virtual threads in {@link #startStrandThread} and {@link
-   * #startFrameworkInternalThread} via {@link ScopedValue#where(ScopedValue, Object)}.
+   * Returns {@code true} if a Strands scope is bound to the current thread (Open or Shutting Down).
    */
-  private static final ScopedValue<Scope> CURRENT_SCOPE = ScopedValue.newInstance();
-
-  /** Returns {@code true} if a Strands scope is currently bound to the current thread. */
   static boolean isBound() {
     return CURRENT_SCOPE.isBound();
   }
 
-  /** Returns the current {@link Scope} for the current thread. */
+  /**
+   * Returns the current {@link Scope} (Open or Shutting Down), or throws {@link
+   * IllegalStateException}.
+   */
   static Scope current() {
     checkState(
         CURRENT_SCOPE.isBound(),
@@ -63,203 +88,787 @@ final class Scope implements AutoCloseable {
   }
 
   /**
-   * Runs the given {@code task} in a new {@link Scope} with the given {@link ExecutionContext}.
-   *
-   * <p>This is the point of control for choosing which environment to run Strands with; everything
-   * within this scope will use the provided boundary.
-   *
-   * @throws X if the task failed with an exception rather than returning a result
+   * Returns the current {@link Scope} if it is {@code Open}, or throws {@link
+   * IllegalStateException}.
    */
-  static <T extends @Nullable Object, X extends Throwable> T run(
-      ExecutionContext context, Task<T, X> task) throws X {
-    Scope scope = new Scope(context);
-    // Run the task in a ScopedValue context to make the scope available to any Strands created in
-    // the task.
-    return ScopedValue.where(CURRENT_SCOPE, scope)
-        .<T, X>call(
-            () -> {
-              long openNanos = scope.fireScopeOpenEvent();
-              try {
-                return task.run();
-              } finally {
+  static Scope currentOpen() {
+    Scope current = current();
+    checkState(current.isOpen(), "Current Strands scope is shutting down or terminated.");
+    return current;
+  }
+
+  /**
+   * Executes {@code task} synchronously in an explicit inline lexical child {@link Scope} of the
+   * current {@code Open} scope.
+   */
+  // X is rethrown via Exceptions.sneakyThrow inside ScopedValue.Carrier.call.
+  @SuppressWarnings("CheckedExceptionNotThrown")
+  static <T extends @Nullable Object, X extends Throwable> T runInlineChild(Task<T, X> task)
+      throws X {
+    requireNonNull(task, "task");
+    Scope parent = currentOpen();
+    ExecutionContext ctx = parent.context();
+    Scope child = new Scope(ctx, parent);
+    ctx.fireScopeCreateEvent();
+    boolean timed = ctx.shouldTime();
+    long openNanos = timed ? System.nanoTime() : 0L;
+    ctx.fireScopeOpenEvent(EventListener.UNTIMED_NANOS);
+
+    try {
+      @SuppressWarnings("nullness") // ScopedValue.Carrier.call JDK stub lacks @Nullable bound on R.
+      T result =
+          ScopedValue.where(CURRENT_SCOPE, child)
+              .call(() -> {
+                T value;
                 try {
-                  scope.close();
-                } finally {
-                  scope.fireScopeCloseEvent(openNanos);
+                  value = task.run();
+                } catch (Throwable bodyFailure) {
+                  Throwable exitFailure = child.closeOnExit(bodyFailure);
+                  throw Exceptions.sneakyThrow(requireNonNull(exitFailure));
                 }
-              }
-            });
+                Throwable exitFailure = child.closeOnExit(/* bodyFailure= */ null);
+                if (exitFailure != null) {
+                  throw Exceptions.sneakyThrow(exitFailure);
+                }
+                return value;
+              });
+      return result;
+    } finally {
+      long runtimeNanos =
+          timed ? Math.max(0L, System.nanoTime() - openNanos) : EventListener.UNTIMED_NANOS;
+      ctx.fireScopeCloseEvent(runtimeNanos);
+    }
   }
 
   private final ExecutionContext context;
-  private final ScopeThreadFlock flock;
+  private final @Nullable Scope parent;
 
-  @SuppressWarnings("nullness") // 'this' is under initialization when computing identity string.
-  private Scope(ExecutionContext context) {
-    this.context = context;
-    this.flock = new ScopeThreadFlock(Objects.toIdentityString(this));
+  // Written on construction; read under gateLocked in getOrCreateOpenFlockLocked() and during
+  // Part 1.1 unparking; cleared to null in closeOnExit() finally so exited VTs are never retained.
+  @SuppressWarnings("ThreadSafe") // Volatile cleared once after Part 1.1 and Open -> Shutting Down.
+  private volatile @Nullable Thread ownerThread;
+
+  // Why an inline VarHandle spin-gate rather than synchronized(this) / ConcurrentHashMap (matching
+  // SequentialExecutor and ScopeThreadFlock):
+  //
+  // 1. On JDK 25+ (JEP 491), contending on a Java monitor—including internal bucket monitors inside
+  //    ConcurrentHashMap—unmounts a virtual thread and yields the Execution Tree's Single-Execution
+  //    Permit. Because external threads (unscoped strand.cancel(), DeadlineTimers, interop
+  //    callbacks) touch Scope concurrently with tree-managed virtual threads, monitor contention
+  //    would turn non-blocking APIs (Strands.async/launch, onScopeExitAwaitAndReport) into hidden
+  //    Suspension Points violating [CORE-EXEC-2].
+  // 2. Keeping admission (isOpen + ownedStrands.add + awaitAndReportSet.add), explicit policy
+  //    assignment, and the Open -> Shutting Down transition inside one atomic non-unmounting
+  //    critical section eliminates transient-registration rollbacks, policy loser-visibility races,
+  //    and the window between awaitAndReportAll() completing and admission closing.
+  // 3. Keeping gateLocked directly on Scope avoids allocating a separate lock object per scope.
+  //
+  // Strict discipline: the gate is held ONLY for O(1) in-memory state/set updates (swapping out
+  // ownedStrands on Shutting Down so closeOnExit() iterates outside the gate). Never invoke user
+  // code, listeners, Thread.interrupt(), LockSupport.unpark(), or O(N) loops while holding gate.
+  @SuppressWarnings("ThreadSafe") // Non-unmounting VarHandle spin-gate.
+  private volatile boolean gateLocked;
+
+  @SuppressWarnings("ThreadSafe") // Written under gateLocked; volatile read.
+  private volatile Object flockOrState = OPEN_NO_FLOCK;
+
+  @SuppressWarnings("ThreadSafe") // Lazily allocated under gateLocked; swapped to null on Shutting Down.
+  private @Nullable HashSet<AbstractStrand<?>> ownedStrands;
+
+  @SuppressWarnings("ThreadSafe") // Lazily allocated under gateLocked; cleared on Shutting Down.
+  private @Nullable LinkedHashSet<AbstractStrand<?>> awaitAndReportSet;
+
+  @SuppressWarnings("ThreadSafe") // Active strictly during awaitAndReportAll(); cleared in finally.
+  private volatile @Nullable ConcurrentLinkedQueue<AbstractStrand<?>> normalExitPruneQueue;
+
+  Scope(ExecutionContext context, @Nullable Scope parent) {
+    this.context = requireNonNull(context);
+    this.parent = parent;
+    this.ownerThread = Thread.currentThread();
   }
 
-  /** Returns the {@link ExecutionContext} for this scope. */
+  private void acquireGate() {
+    while (!GATE_LOCKED_HANDLE.compareAndSet(this, false, true)) {
+      while ((boolean) GATE_LOCKED_HANDLE.getOpaque(this)) {
+        Thread.onSpinWait();
+      }
+    }
+  }
+
+  private void releaseGate() {
+    GATE_LOCKED_HANDLE.setRelease(this, false);
+  }
+
   ExecutionContext context() {
     return context;
   }
 
-  @Override
-  public void close() {
+  /** Returns {@code true} if this scope is {@code ancestor} or a nested descendant of it. */
+  boolean isDescendantOf(Scope ancestor) {
+    for (Scope s = this; s != null; s = s.parent) {
+      if (s == ancestor) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** Returns {@code true} while this scope is in the {@code Open} state. */
+  boolean isOpen() {
+    return flockOrState != CLOSED;
+  }
+
+  /** Returns {@code true} if this scope has begun shutting down or is terminated. */
+  boolean isShuttingDown() {
+    return !isOpen();
+  }
+
+  // =========================================================================
+  // Owned Strand & Policy Tracking
+  // =========================================================================
+
+  void registerOwnedStrand(AbstractStrand<?> strand) {
+    boolean addedAwaitAndReport;
+    acquireGate();
     try {
-      flock.shutdown();
-      flock.interruptAll();
+      checkState(isOpen(), "Cannot register Strand: Scope is shutting down or terminated.");
+      addedAwaitAndReport = registerOwnedStrandLocked(strand);
     } finally {
-      flock.close();
+      releaseGate();
+    }
+    if (addedAwaitAndReport) {
+      unparkNormalExitWaiter();
+    }
+  }
+
+  private boolean registerOwnedStrandLocked(AbstractStrand<?> strand) {
+    HashSet<AbstractStrand<?>> set = ownedStrands;
+    if (set == null) {
+      set = new HashSet<>();
+      ownedStrands = set;
+    }
+    set.add(strand);
+    if (strand.scopeExitPolicy() == ScopeExitPolicy.AWAIT_AND_REPORT) {
+      return addToAwaitAndReportLocked(strand);
+    }
+    return false;
+  }
+
+  void unregisterOwnedStrand(AbstractStrand<?> strand) {
+    acquireGate();
+    try {
+      if (ownedStrands != null) {
+        ownedStrands.remove(strand);
+      }
+      if (awaitAndReportSet != null) {
+        awaitAndReportSet.remove(strand);
+      }
+    } finally {
+      releaseGate();
+    }
+  }
+
+  /** Package-private count of currently retained owned strands for bounded-retention tests. */
+  int trackedOwnedStrandCount() {
+    acquireGate();
+    try {
+      return ownedStrands == null ? 0 : ownedStrands.size();
+    } finally {
+      releaseGate();
     }
   }
 
   /**
-   * Creates and starts a new virtual thread for the given task bound to this scope and subject to
-   * the scope's single-execution guarantee.
-   *
-   * <p>All thread creation should use this method unless there is a specific reason the
-   * single-execution guarantee should not apply. See {@link #startFrameworkInternalThread}.
+   * Package-private count of currently retained {@code Await and Report} strands for
+   * bounded-retention tests.
    */
-  @CanIgnoreReturnValue
-  Thread startStrandThread(Runnable task) {
-    ContextPropagationOperator operator = context.contextPropagationOperator();
-    Runnable targetTask = operator != null ? operator.apply(task) : task;
-    Runnable scopedTask =
-        () -> {
+  int trackedAwaitAndReportCount() {
+    acquireGate();
+    try {
+      return awaitAndReportSet == null ? 0 : awaitAndReportSet.size();
+    } finally {
+      releaseGate();
+    }
+  }
+
+  /**
+   * Atomically verifies this scope is {@code Open}, advances {@code strand}'s policy to {@code
+   * Await and Report}, and registers it in {@code awaitAndReportSet} under the non-unmounting
+   * spin-gate.
+   */
+  void assignAwaitAndReport(AbstractStrand<?> strand) {
+    boolean added = false;
+    acquireGate();
+    try {
+      checkState(isOpen(), "Explicit Scope-Exit Policy assignment requires an Open Scope.");
+      if (strand.advancePolicyToAwaitAndReportLocked()) {
+        added = addToAwaitAndReportLocked(strand);
+      }
+    } finally {
+      releaseGate();
+    }
+    if (added) {
+      unparkNormalExitWaiter();
+    }
+  }
+
+  /**
+   * Atomically verifies this scope is {@code Open} and advances {@code strand}'s policy to {@code
+   * Cancel and Discard} under the non-unmounting spin-gate (symmetric with {@link
+   * #assignAwaitAndReport(AbstractStrand)}).
+   */
+  void assignCancelAndDiscard(AbstractStrand<?> strand) {
+    boolean wasAwaitAndReport;
+    acquireGate();
+    try {
+      checkState(isOpen(), "Explicit Scope-Exit Policy assignment requires an Open Scope.");
+      wasAwaitAndReport =
+          strand.advancePolicyToCancelAndDiscardLocked() == ScopeExitPolicy.AWAIT_AND_REPORT;
+      if (wasAwaitAndReport && awaitAndReportSet != null) {
+        awaitAndReportSet.remove(strand);
+      }
+      if (strand.canReleaseFromOwningScope() && ownedStrands != null) {
+        ownedStrands.remove(strand);
+      }
+    } finally {
+      releaseGate();
+    }
+    if (wasAwaitAndReport) {
+      ConcurrentLinkedQueue<AbstractStrand<?>> pruneQueue = normalExitPruneQueue;
+      if (pruneQueue != null) {
+        pruneQueue.add(strand);
+        unparkOwner();
+      }
+    }
+  }
+
+  private boolean addToAwaitAndReportLocked(AbstractStrand<?> strand) {
+    if (strand.isOutcomeDelivered()
+        || strand.scopeExitPolicy() != ScopeExitPolicy.AWAIT_AND_REPORT
+        || (strand.state() == Strand.State.SUCCEEDED && !strand.hasPendingDeliveryObligation())) {
+      return false;
+    }
+    LinkedHashSet<AbstractStrand<?>> set = awaitAndReportSet;
+    if (set == null) {
+      set = new LinkedHashSet<>();
+      awaitAndReportSet = set;
+    }
+    return set.add(strand);
+  }
+
+  void onStrandPrunedOrReleased(
+      AbstractStrand<?> strand, boolean prunedFromNormalExit, boolean unregisterOwned) {
+    acquireGate();
+    try {
+      if (unregisterOwned && ownedStrands != null) {
+        ownedStrands.remove(strand);
+      }
+      if ((prunedFromNormalExit || unregisterOwned) && awaitAndReportSet != null) {
+        awaitAndReportSet.remove(strand);
+      }
+    } finally {
+      releaseGate();
+    }
+    if (prunedFromNormalExit) {
+      ConcurrentLinkedQueue<AbstractStrand<?>> pruneQueue = normalExitPruneQueue;
+      if (pruneQueue != null) {
+        pruneQueue.add(strand);
+        unparkOwner();
+      }
+    }
+  }
+
+  private void unparkNormalExitWaiter() {
+    if (normalExitPruneQueue != null) {
+      unparkOwner();
+    }
+  }
+
+  private void unparkOwner() {
+    Thread owner = ownerThread;
+    if (owner != null) {
+      LockSupport.unpark(owner);
+    }
+  }
+
+  private @Nullable AbstractStrand<?> pollNextAwaitAndReport() {
+    acquireGate();
+    try {
+      if (awaitAndReportSet == null || awaitAndReportSet.isEmpty()) {
+        return null;
+      }
+      Iterator<AbstractStrand<?>> it = awaitAndReportSet.iterator();
+      AbstractStrand<?> next = it.next();
+      it.remove();
+      return next;
+    } finally {
+      releaseGate();
+    }
+  }
+
+  private boolean isAwaitAndReportEmpty() {
+    acquireGate();
+    try {
+      return awaitAndReportSet == null || awaitAndReportSet.isEmpty();
+    } finally {
+      releaseGate();
+    }
+  }
+
+  // =========================================================================
+  // Two-Part Deterministic Scope Close ([CORE-SCOPE-4])
+  // =========================================================================
+
+  /**
+   * Executes Part 1 (Normal-Exit Policy Actions, Scope Shutdown, Uninterruptible Exit Join) and
+   * Part 2 (Post-Barrier Outcome Disposition) for this scope.
+   *
+   * <p>For child scopes (explicit or implicit), marks this scope {@code Terminated} before
+   * returning; for top-level scopes, the caller marks {@code Terminated} at stage 5 after logical
+   * context restoration.
+   */
+  @Nullable Throwable closeOnExit(@Nullable Throwable bodyFailure) {
+    Throwable exitFailure = bodyFailure;
+
+    // Part 1.1 & atomic Part 1.2 transition (Open -> Shutting Down).
+    // On normal exit with no pending Await-and-Report strands, fast-path directly into Shutting
+    // Down under the gate. Otherwise await all Await-and-Report strands in completion order and
+    // transition Open -> Shutting Down atomically once empty so no racing strand can slip through.
+    ShutdownSnapshot shutdown;
+    if (exitFailure == null) {
+      shutdown = tryTransitionToShuttingDownIfNoAwaitAndReport();
+      if (shutdown == null) {
+        @Nullable ShutdownSnapshot[] normalShutdown = new @Nullable ShutdownSnapshot[1];
+        exitFailure = awaitAndReportAll(normalShutdown);
+        shutdown = normalShutdown[0] != null ? normalShutdown[0] : transitionToShuttingDown();
+      }
+    } else {
+      shutdown = transitionToShuttingDown();
+    }
+
+    ScopeThreadFlock flock = shutdown.flock();
+    Set<AbstractStrand<?>> strands = shutdown.strands();
+
+    // Part 1.2 + Part 1.3 (Exit Barrier) followed by Part 2 (Post-Barrier Outcome Disposition).
+    // Child scopes enter Terminated when ScopedValue.CURRENT_SCOPE unbinds after Part 2 completes
+    // ([CORE-SCOPE-4]), while guaranteeing ownerThread clearing in finally on any unexpected throw.
+    try {
+      try {
+        if (exitFailure == null && strands != null) {
+          for (AbstractStrand<?> strand : strands) {
+            if (!strand.isOutcomeDelivered()
+                && strand.scopeExitPolicy() == ScopeExitPolicy.CANCEL_AND_DISCARD) {
+              strand.cancel();
+            }
+          }
+        }
+
+        // Invoke Early-Termination Initiation (SCOPE_SHUTDOWN) on every remaining Non-Terminal
+        // Strand not already cancelling.
+        if (strands != null) {
+          for (AbstractStrand<?> strand : strands) {
+            Strand.State st = strand.state();
+            if (!st.isTerminal() && st != Strand.State.CANCELLING) {
+              var _ = strand.initiateScopeShutdown();
+            }
+          }
+        }
+      } finally {
+        if (flock != null) {
           try {
-            ScopedValue.where(CURRENT_SCOPE, this).run(targetTask);
+            flock.interruptAll();
           } finally {
-            flock.unregister(Thread.currentThread());
+            flock.close();
+          }
+        }
+        // Part 1.3 (continued): Uninterruptibly join any remaining in-flight zero-VT Strands (e.g.,
+        // callback-driven compositions or bridged ListenableFutures in finishing or CANCELLING on
+        // external/framework threads not covered by ScopeThreadFlock).
+        if (strands != null) {
+          for (AbstractStrand<?> strand : strands) {
+            if (!strand.state().isTerminal()) {
+              strand.awaitTerminalUninterruptibly();
+            }
+          }
+        }
+      }
+
+      // Part 2: Post-Barrier Outcome Disposition (all owned Strands are now Terminal).
+      if (strands != null && !strands.isEmpty()) {
+        if (exitFailure != null) {
+          // Exceptional Scope Exit: attach reportable failures of every remaining Undelivered
+          // Strand.
+          List<Throwable> reportable = new ArrayList<>();
+          for (AbstractStrand<?> strand : strands) {
+            if (strand.isOutcomeDelivered()) {
+              continue;
+            }
+            ScopeExitPolicy finalPolicy = strand.scopeExitPolicy();
+            reportable.clear();
+            strand.collectReportableFailures(finalPolicy, reportable);
+            for (Throwable f : reportable) {
+              Exceptions.addSuppressedSafe(exitFailure, f);
+            }
+          }
+        } else {
+          // Normal Scope Exit: escalate hidden failures without disturbing normal return value.
+          int unassignedCount = 0;
+          List<Throwable> unassignedReportable = null;
+          List<Throwable> cancelDiscardCleanup = null;
+          List<Throwable> scratch = new ArrayList<>();
+          for (AbstractStrand<?> strand : strands) {
+            if (strand.isOutcomeDelivered()) {
+              continue;
+            }
+            ScopeExitPolicy finalPolicy = strand.scopeExitPolicy();
+            scratch.clear();
+            strand.collectReportableFailures(finalPolicy, scratch);
+            if (finalPolicy == ScopeExitPolicy.UNASSIGNED) {
+              unassignedCount++;
+              if (!scratch.isEmpty()) {
+                if (unassignedReportable == null) {
+                  unassignedReportable = new ArrayList<>();
+                }
+                unassignedReportable.addAll(scratch);
+              }
+            } else if (finalPolicy == ScopeExitPolicy.CANCEL_AND_DISCARD && !scratch.isEmpty()) {
+              if (cancelDiscardCleanup == null) {
+                cancelDiscardCleanup = new ArrayList<>();
+              }
+              cancelDiscardCleanup.addAll(scratch);
+            }
+          }
+          if (unassignedCount > 0) {
+            UndeliveredStrandOutcomeException aggregated =
+                new UndeliveredStrandOutcomeException(
+                    unassignedCount
+                        + " strand(s) exited scope with undelivered outcome(s) under default"
+                        + " Unassigned policy.");
+            if (unassignedReportable != null) {
+              for (Throwable f : unassignedReportable) {
+                Exceptions.addSuppressedSafe(aggregated, f);
+              }
+            }
+            context.reportUnhandledException(
+                Environment.UnhandledSource.UNDELIVERED_STRAND_OUTCOME, aggregated);
+          }
+          if (cancelDiscardCleanup != null) {
+            for (Throwable f : cancelDiscardCleanup) {
+              context.reportUnhandledException(
+                  Environment.UnhandledSource.UNDELIVERED_CANCELLATION_CLEANUP_FAILURE, f);
+            }
+          }
+        }
+        strands.clear();
+      }
+    } finally {
+      this.ownerThread = null;
+    }
+
+    return exitFailure;
+  }
+
+  private @Nullable Throwable awaitAndReportAll(@Nullable ShutdownSnapshot[] completedShutdownOut) {
+    Map<AbstractStrand<?>, AbstractStrand.ListenerRegistration> pending = new HashMap<>();
+    ConcurrentLinkedQueue<AbstractStrand<?>> completedOrder = new ConcurrentLinkedQueue<>();
+    ConcurrentLinkedQueue<AbstractStrand<?>> pruneQueue = new ConcurrentLinkedQueue<>();
+    Thread owner = requireNonNull(this.ownerThread);
+    this.normalExitPruneQueue = pruneQueue;
+    try {
+      while (true) {
+        // 1. Drain newly assigned Await-and-Report Strands in assignment order.
+        AbstractStrand<?> next;
+        while ((next = pollNextAwaitAndReport()) != null) {
+          if (pending.containsKey(next)
+              || next.isOutcomeDelivered()
+              || next.scopeExitPolicy() != ScopeExitPolicy.AWAIT_AND_REPORT) {
+            continue;
+          }
+          Result<?> alreadyDone = next.terminalResult();
+          if (alreadyDone != null) {
+            Throwable failure = deliverIfAwaited(next, alreadyDone);
+            if (failure != null) {
+              return failure;
+            }
+          } else {
+            AbstractStrand<?> strand = next;
+            AbstractStrand.ListenerRegistration reg =
+                strand.registerListener(() -> {
+                  completedOrder.add(strand);
+                  LockSupport.unpark(owner);
+                });
+            if (reg == null) {
+              Throwable failure = deliverIfAwaited(strand, requireNonNull(strand.terminalResult()));
+              if (failure != null) {
+                return failure;
+              }
+            } else {
+              pending.put(strand, reg);
+              // Re-check after inserting into pending so a concurrent delivery/policy change that
+              // raced ahead of pending.put cannot leave a stale entry.
+              if (strand.isOutcomeDelivered()
+                  || strand.scopeExitPolicy() != ScopeExitPolicy.AWAIT_AND_REPORT) {
+                AbstractStrand.ListenerRegistration removed = pending.remove(strand);
+                if (removed != null) {
+                  removed.close();
+                }
+              }
+            }
+          }
+        }
+
+        // 2. Process completions in completion order (fail-fast), detaching immediately.
+        AbstractStrand<?> doneStrand;
+        while ((doneStrand = completedOrder.poll()) != null) {
+          AbstractStrand.ListenerRegistration reg = pending.remove(doneStrand);
+          if (reg != null) {
+            reg.close();
+          }
+          Throwable failure =
+              deliverIfAwaited(doneStrand, requireNonNull(doneStrand.terminalResult()));
+          if (failure != null) {
+            return failure;
+          }
+        }
+
+        // 3. Prune Strands that became Delivered or Cancel-and-Discard mid-wait, detaching
+        // immediately so completed/pruned strands are never pinned until slower siblings finish.
+        AbstractStrand<?> pruned;
+        while ((pruned = pruneQueue.poll()) != null) {
+          AbstractStrand.ListenerRegistration reg = pending.remove(pruned);
+          if (reg != null) {
+            reg.close();
+          }
+        }
+
+        if (pending.isEmpty()) {
+          ShutdownSnapshot done = tryTransitionToShuttingDownIfNoAwaitAndReport();
+          if (done != null) {
+            completedShutdownOut[0] = done;
+            return null;
+          }
+          continue;
+        }
+
+        // 4. Check interruption before parking (restoring interrupt bit & wrapping per
+        // [CORE-FAIL-1]).
+        if (Thread.currentThread().isInterrupted()) {
+          return FailedTaskException.wrap(new InterruptedException());
+        }
+
+        if (completedOrder.isEmpty() && pruneQueue.isEmpty() && isAwaitAndReportEmpty()) {
+          LockSupport.park(this);
+        }
+      }
+    } finally {
+      this.normalExitPruneQueue = null;
+      for (AbstractStrand.ListenerRegistration reg : pending.values()) {
+        reg.close();
+      }
+      pending.clear();
+    }
+  }
+
+  private static @Nullable Throwable deliverIfAwaited(AbstractStrand<?> strand, Result<?> result) {
+    if (strand.isOutcomeDelivered()
+        || strand.scopeExitPolicy() != ScopeExitPolicy.AWAIT_AND_REPORT) {
+      return null;
+    }
+    strand.markOutcomeDelivered();
+    return result.isFailed() ? FailedTaskException.wrap(result.failure()) : null;
+  }
+
+  private @Nullable ShutdownSnapshot tryTransitionToShuttingDownIfNoAwaitAndReport() {
+    acquireGate();
+    try {
+      if (awaitAndReportSet != null && !awaitAndReportSet.isEmpty()) {
+        return null;
+      }
+      return transitionToShuttingDownLocked();
+    } finally {
+      releaseGate();
+    }
+  }
+
+  private ShutdownSnapshot transitionToShuttingDown() {
+    acquireGate();
+    try {
+      return transitionToShuttingDownLocked();
+    } finally {
+      releaseGate();
+    }
+  }
+
+  private ShutdownSnapshot transitionToShuttingDownLocked() {
+    ScopeThreadFlock flock;
+    Object s = flockOrState;
+    if (s instanceof ScopeThreadFlock existing) {
+      existing.shutdown();
+      flock = existing;
+    } else {
+      flock = null;
+    }
+    flockOrState = CLOSED;
+    Set<AbstractStrand<?>> strands = ownedStrands;
+    ownedStrands = null;
+    awaitAndReportSet = null;
+    return new ShutdownSnapshot(flock, strands);
+  }
+
+  private @Nullable ScopeThreadFlock getOrCreateOpenFlockLocked() {
+    Object current = flockOrState;
+    if (current == OPEN_NO_FLOCK) {
+      ScopeThreadFlock created = new ScopeThreadFlock(requireNonNull(ownerThread));
+      flockOrState = created;
+      return created;
+    }
+    return current instanceof ScopeThreadFlock flock ? flock : null;
+  }
+
+  // =========================================================================
+  // Virtual Thread Launching (Managed Execution, Outcome-Less, Internal)
+  // =========================================================================
+
+  /**
+   * Atomically admits {@code strand} into this {@code Open} scope's tracking sets and registers a
+   * newly created virtual thread for {@code envelope} in this scope's flock under a single
+   * non-unmounting spin-gate acquisition, then starts the virtual thread.
+   *
+   * <p>Returns {@code null} with zero mutation to scope or flock state if this scope is already
+   * {@code Shutting Down} or {@code Terminated}.
+   */
+  @Nullable Thread tryRegisterAndStartOwnedStrand(AbstractStrand<?> strand, Runnable envelope) {
+    return tryStartFlockThread(strand, context.taskThreadFactory(), envelope);
+  }
+
+  /**
+   * Conditionally dispatches an outcome-less raw continuation slice ({@code [INTEROP-SPI-SCOPE-1]}
+   * #2) into this scope using the reusable {@code capturedSnapshot}.
+   */
+  boolean tryDispatchSlice(Runnable slice, @Nullable ContextPropagationOperator capturedSnapshot) {
+    requireNonNull(slice, "slice");
+    if (!isOpen()) {
+      return false;
+    }
+    @Nullable Throwable[] sliceFailure = new @Nullable Throwable[1];
+    boolean[] innerInvoked = new boolean[1];
+    Runnable innerBody =
+        () -> {
+          innerInvoked[0] = true;
+          ScopedValue.where(CURRENT_SCOPE, this)
+              .run(() -> {
+                try {
+                  slice.run();
+                } catch (Throwable t) {
+                  if (t instanceof InterruptedException) {
+                    Thread.currentThread().interrupt();
+                  }
+                  sliceFailure[0] = t;
+                }
+              });
+        };
+    Runnable wrapped =
+        capturedSnapshot != null ? requireNonNull(capturedSnapshot.apply(innerBody)) : innerBody;
+    Runnable envelope =
+        () -> {
+          // Stage 1: pre-cancel / pre-interrupt check (skip Stages 2-4; never discard snapshot).
+          if (!isOpen() || Thread.currentThread().isInterrupted()) {
+            return;
+          }
+          // Stage 2-4: Install -> Slice -> Restore.
+          Throwable stage2Or4Failure = null;
+          try {
+            wrapped.run();
+          } catch (Throwable t) {
+            if (t instanceof InterruptedException) {
+              Thread.currentThread().interrupt();
+            }
+            stage2Or4Failure = t;
+          }
+          if (stage2Or4Failure == null && !innerInvoked[0]) {
+            stage2Or4Failure =
+                new IllegalStateException(
+                    "ContextPropagationOperator returned without invoking the wrapped runnable.");
+          }
+          if (!isOpen()) {
+            context.escalateUnwindingFailures(
+                Environment.UnhandledSource.UNHANDLED_CONTINUATION_SLICE_FAILURE,
+                sliceFailure[0],
+                stage2Or4Failure);
+          } else {
+            Throwable combined = Exceptions.combineFailures(sliceFailure[0], stage2Or4Failure);
+            if (combined != null) {
+              // Scope is still Open: escalate EVERY escaping exception (including
+              // InterruptedException) unwrapped per [INTEROP-SPI-SCOPE-1] #2.
+              context.reportUnhandledException(
+                  Environment.UnhandledSource.UNHANDLED_CONTINUATION_SLICE_FAILURE, combined);
+            }
           }
         };
-    Thread thread = null;
-    try {
-      thread = context.taskThreadFactory().newVirtualThread(scopedTask);
-      flock.register(thread);
-      thread.start();
-    } catch (Throwable t) {
-      if (t instanceof InterruptedException) {
-        Thread.currentThread().interrupt(); // Preserve interrupted status
-      }
-      if (thread != null) {
-        // If we managed to create the thread, but failed to start it, just immediately unregister
-        // the thread to avoid a dangling reference. If we also failed to register the thread, this
-        // is a no-op.
-        flock.unregister(thread);
-      }
-      throw t;
-    }
+    return tryStartFlockThread(/* strand= */ null, context.taskThreadFactory(), envelope) != null;
+  }
+
+  /**
+   * Starts a context-free, scope-free internal adapter virtual thread (e.g., blocking {@link
+   * java.util.concurrent.Future} adapter) drained by this scope's exit barrier.
+   */
+  @CanIgnoreReturnValue
+  Thread startContextFreeInternalThread(Runnable task) {
+    requireNonNull(task, "task");
+    Thread thread = tryStartFlockThread(/* strand= */ null, /* factory= */ null, task);
+    checkState(thread != null, "Scope is shutting down or terminated.");
     return thread;
   }
 
-  /**
-   * Creates and starts a framework internal task on a new virtual thread bound to this scope, but
-   * <b>not</b> subject to the scope's single-execution guarantee.
-   *
-   * <p>This method is intended for framework-internal workloads that can operate outside the bounds
-   * of the scope's single-execution guarantee, but which should still be bound to the scope for
-   * purposes of scope closure. These threads do not propagate context from the surrounding scope.
-   *
-   * <p>For example, {@link UnorderedGatherer} and {@link OrderedGatherer} use this method to start
-   * threads for handling timeouts to avoid threads backing Strands blocking promptly marking slow
-   * Strands as timed out.
-   *
-   * <p>This method <b>must</b> be used instead of creating a new virtual thread directly (e.g. via
-   * {@link Thread#ofVirtual()}) as this method will ensure the thread is properly registered with
-   * the scope and adhere to the framework's structured concurrency semantics.
-   */
-  @CanIgnoreReturnValue
-  Thread startFrameworkInternalThread(Runnable task) {
-    Thread thread = null;
-    Runnable scopedTask =
+  private @Nullable Thread tryStartFlockThread(
+      @Nullable AbstractStrand<?> strand, @Nullable VirtualThreadFactory factory, Runnable task) {
+    if (!isOpen()) {
+      return null;
+    }
+    // Construct the unstarted virtual thread outside the spin-gate; flockHolder[0] is populated
+    // under the gate strictly before thread.start() establishes happens-before to the VT.
+    @Nullable ScopeThreadFlock[] flockHolder = new @Nullable ScopeThreadFlock[1];
+    Runnable wrapped =
         () -> {
           try {
-            ScopedValue.where(CURRENT_SCOPE, this).run(task);
+            task.run();
           } finally {
-            flock.unregister(Thread.currentThread());
+            requireNonNull(flockHolder[0]).unregister(Thread.currentThread());
           }
         };
+    Thread thread =
+        factory != null
+            ? factory.newVirtualThread(wrapped)
+            : VirtualThreadFactory.newFrameworkVirtualThread(wrapped);
+
+    boolean addedAwaitAndReport = false;
+    ScopeThreadFlock flock;
+    acquireGate();
     try {
-      thread = VirtualThreadFactory.framework().newVirtualThread(scopedTask);
-      flock.register(thread);
+      flock = getOrCreateOpenFlockLocked();
+      if (flock == null || !flock.tryRegister(thread)) {
+        return null;
+      }
+      flockHolder[0] = flock;
+      if (strand != null) {
+        addedAwaitAndReport = registerOwnedStrandLocked(strand);
+      }
+    } finally {
+      releaseGate();
+    }
+
+    try {
       thread.start();
     } catch (Throwable t) {
       if (t instanceof InterruptedException) {
-        Thread.currentThread().interrupt(); // Preserve interrupted status
+        Thread.currentThread().interrupt();
       }
-      if (thread != null) {
-        // If we managed to create the thread, but failed to start it, just immediately unregister
-        // the thread to avoid a dangling reference. If we also failed to register the thread, this
-        // is a no-op.
-        flock.unregister(thread);
-      }
+      flock.unregister(thread);
       throw t;
     }
+    if (addedAwaitAndReport) {
+      unparkNormalExitWaiter();
+    }
     return thread;
-  }
-
-  @SuppressWarnings("ReferenceEquality") // Intentional identity comparison with EventListener.EMPTY
-  private final long fireScopeOpenEvent() {
-    if (context.eventListener() == EventListener.EMPTY) {
-      return EventListener.UNTIMED_NANOS;
-    }
-    long openNanos =
-        context.timingMode() == TimingMode.FULL ? System.nanoTime() : EventListener.UNTIMED_NANOS;
-    try {
-      context.eventListener().scopeOpen();
-    } catch (Throwable e) {
-      // Reduces the size of this method to make it more likely for the JVM to inline it.
-      handleScopeOpenInterruptAndWarn(e);
-    }
-    return openNanos;
-  }
-
-  /**
-   * Logs a warning about the {@code scopeOpen} event with the given exception and restores the
-   * interrupted status of the current thread if necessary.
-   *
-   * <p>This method exists to reduce the size of {@link #fireScopeOpenEvent} to make it more likely
-   * for the JVM to inline it, particularly because this exception path should be very rare.
-   */
-  private static final void handleScopeOpenInterruptAndWarn(Throwable e) {
-    if (e instanceof InterruptedException) {
-      Thread.currentThread().interrupt(); // Restore the interrupted status.
-    }
-    logger.atWarning().atMostEvery(1, MINUTES).withCause(e).log(
-        "Caught an exception in response to an scopeOpen event.");
-  }
-
-  @SuppressWarnings("ReferenceEquality") // Intentional identity comparison with EventListener.EMPTY
-  private final void fireScopeCloseEvent(long openNanos) {
-    if (context.eventListener() == EventListener.EMPTY) {
-      return;
-    }
-    long durationNanos =
-        context.timingMode() == TimingMode.FULL
-            ? System.nanoTime() - openNanos
-            : EventListener.UNTIMED_NANOS;
-    try {
-      context.eventListener().scopeClose(durationNanos);
-    } catch (Throwable e) {
-      // Reduces the size of this method to make it more likely for the JVM to inline it.
-      handleScopeCloseInterruptAndWarn(e);
-    }
-  }
-
-  /**
-   * Logs a warning about the {@code scopeClose} event with the given exception and restores the
-   * interrupted status of the current thread if necessary.
-   *
-   * <p>This method exists to reduce the size of {@link #fireScopeCloseEvent} to make it more likely
-   * for the JVM to inline it, particularly because this exception path should be very rare.
-   */
-  private static final void handleScopeCloseInterruptAndWarn(Throwable e) {
-    if (e instanceof InterruptedException) {
-      Thread.currentThread().interrupt(); // Restore the interrupted status.
-    }
-    logger.atWarning().atMostEvery(1, MINUTES).withCause(e).log(
-        "Caught an exception in response to an scopeClose event.");
   }
 }
