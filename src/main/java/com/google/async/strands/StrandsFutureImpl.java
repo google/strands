@@ -30,7 +30,6 @@ import java.lang.invoke.VarHandle;
 import java.time.Duration;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
-import java.util.function.Consumer;
 import org.jspecify.annotations.Nullable;
 
 /** Default package-private implementation of {@link StrandsFuture}. */
@@ -183,7 +182,7 @@ final class StrandsFutureImpl<T extends @Nullable Object> extends AbstractFuture
     }
     // The action is caller-supplied code, so it runs outside the gate.
     try {
-      runIsolated(action, StrandsFutureImpl::logCancelFailure);
+      Exceptions.runIsolated(action, StrandsFutureImpl::logCancelFailure);
     } finally {
       if (Thread.currentThread().isInterrupted()) {
         cancelActionInterruptedThread = Thread.currentThread();
@@ -225,7 +224,7 @@ final class StrandsFutureImpl<T extends @Nullable Object> extends AbstractFuture
       releaseGate();
     }
     // Already cancelled: run now, outside the gate because the action is caller-supplied code.
-    runIsolated(action, StrandsFutureImpl::logCancelFailure);
+    Exceptions.runIsolated(action, StrandsFutureImpl::logCancelFailure);
   }
 
   /**
@@ -407,39 +406,9 @@ final class StrandsFutureImpl<T extends @Nullable Object> extends AbstractFuture
   }
 
   private static void dispatchSingle(Runnable listener, Executor executor) {
-    runIsolated(
+    Exceptions.runIsolated(
         () -> executor.execute(listener),
         failure -> logDispatchFailure(listener, executor, failure));
-  }
-
-  /**
-   * Runs caller-supplied {@code action}, handing anything it throws to {@code failureLogger}
-   * instead of propagating it. The thread is left interrupted if it was interrupted on entry or if
-   * the action or the logger interrupted it.
-   *
-   * <p>Production always passes one of the Flogger-backed loggers below. The logger is a parameter
-   * because those are rate-limited ({@code atMostEvery(1, MINUTES)}), so a test that relies on them
-   * to exercise a throwing or interrupt-clearing logger silently stops doing so after the first hit
-   * in a shared test JVM. Injecting the logger keeps those isolation tests deterministic.
-   */
-  static void runIsolated(Runnable action, Consumer<Throwable> failureLogger) {
-    boolean wasInterrupted = Thread.currentThread().isInterrupted();
-    try {
-      action.run();
-    } catch (Throwable t) {
-      wasInterrupted |= t instanceof InterruptedException || Thread.currentThread().isInterrupted();
-      try {
-        failureLogger.accept(t);
-      } catch (Throwable logFailure) {
-        if (logFailure instanceof InterruptedException) {
-          wasInterrupted = true;
-        }
-      }
-    } finally {
-      if (wasInterrupted) {
-        Thread.currentThread().interrupt();
-      }
-    }
   }
 
   // Logs class names only: toString() on a caller-supplied listener or executor is arbitrary code.

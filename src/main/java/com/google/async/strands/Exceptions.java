@@ -26,6 +26,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ExecutionException;
+import java.util.function.Consumer;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -439,6 +440,38 @@ final class Exceptions {
   static <T extends Throwable> RuntimeException sneakyThrow(Throwable throwable) throws T {
     requireNonNull(throwable, "throwable");
     throw (T) throwable;
+  }
+
+  /**
+   * Runs {@code action}, handing anything it throws to {@code failureLogger} instead of propagating
+   * it (and isolating any failure thrown by {@code failureLogger} itself). The thread is left
+   * interrupted if it was interrupted on entry or if {@code action} or {@code failureLogger}
+   * interrupted it or threw {@link InterruptedException}.
+   *
+   * <p>Production callers typically pass a rate-limited Flogger-backed logger ({@code
+   * atMostEvery(1, MINUTES)}). Taking {@code failureLogger} as a parameter keeps isolation tests
+   * deterministic in a shared test JVM without depending on a static rate limiter.
+   */
+  static void runIsolated(Runnable action, Consumer<Throwable> failureLogger) {
+    requireNonNull(action, "action");
+    requireNonNull(failureLogger, "failureLogger");
+    boolean wasInterrupted = Thread.currentThread().isInterrupted();
+    try {
+      action.run();
+    } catch (Throwable t) {
+      wasInterrupted |= t instanceof InterruptedException || Thread.currentThread().isInterrupted();
+      try {
+        failureLogger.accept(t);
+      } catch (Throwable logFailure) {
+        if (logFailure instanceof InterruptedException) {
+          wasInterrupted = true;
+        }
+      }
+    } finally {
+      if (wasInterrupted) {
+        Thread.currentThread().interrupt();
+      }
+    }
   }
 
   private static boolean isWrapper(Throwable throwable, boolean includeExecutionException) {

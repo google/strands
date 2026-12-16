@@ -35,6 +35,7 @@ import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Phaser;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import org.jspecify.annotations.Nullable;
 import org.junit.After;
@@ -2101,5 +2102,139 @@ public final class ExceptionsTest {
     assertThat(escalationsThatAttachedSeveral).isAtLeast(35);
     assertThat(escalationsWithSeveralSurvivors).isAtLeast(20);
     assertThat(attachmentsThatAttached).isAtLeast(55);
+  }
+
+  @Test
+  public void runIsolated_isolatesActionAndLoggerFailuresAndPreservesInterrupt() {
+    NullPointerException nullAction =
+        assertThrows(NullPointerException.class, () -> Exceptions.runIsolated(null, failure -> {}));
+    assertThat(nullAction).hasMessageThat().contains("action");
+    NullPointerException nullLogger =
+        assertThrows(NullPointerException.class, () -> Exceptions.runIsolated(() -> {}, null));
+    assertThat(nullLogger).hasMessageThat().contains("failureLogger");
+
+    // The logger receives exactly what the action threw, and a normal return logs nothing.
+    RuntimeException actionFailure = new RuntimeException("action failure");
+    List<Throwable> logged = new ArrayList<>();
+    Exceptions.runIsolated(
+        () -> {
+          throw actionFailure;
+        },
+        logged::add);
+    Exceptions.runIsolated(() -> {}, logged::add);
+    assertThat(logged).containsExactly(actionFailure);
+    assertThat(Thread.currentThread().isInterrupted()).isFalse();
+
+    // Pre-existing interrupt is visible to action and survives an action that clears it (both on
+    // normal return and throw).
+    AtomicBoolean normalActionSawInterrupt = new AtomicBoolean(false);
+    Thread.currentThread().interrupt();
+    try {
+      Exceptions.runIsolated(
+          () -> normalActionSawInterrupt.set(Thread.interrupted()), logged::add);
+      assertThat(normalActionSawInterrupt.get()).isTrue();
+      assertThat(Thread.currentThread().isInterrupted()).isTrue();
+    } finally {
+      var _ = Thread.interrupted();
+    }
+    AtomicBoolean throwingActionSawInterrupt = new AtomicBoolean(false);
+    Thread.currentThread().interrupt();
+    try {
+      Exceptions.runIsolated(
+          () -> {
+            throwingActionSawInterrupt.set(Thread.interrupted());
+            throw new RuntimeException("clears-preexisting-interrupt");
+          },
+          failure -> {
+            var _ = Thread.interrupted();
+          });
+      assertThat(throwingActionSawInterrupt.get()).isTrue();
+      assertThat(Thread.currentThread().isInterrupted()).isTrue();
+    } finally {
+      var _ = Thread.interrupted();
+    }
+
+    // Action sets interrupt then throws; hostile logger sees it, clears it, and throws an Error.
+    AtomicBoolean loggerSawActionInterrupt = new AtomicBoolean(false);
+    try {
+      Exceptions.runIsolated(
+          () -> {
+            Thread.currentThread().interrupt();
+            throw new RuntimeException("set-int-then-throw");
+          },
+          failure -> {
+            loggerSawActionInterrupt.set(Thread.interrupted());
+            throw new AssertionError("hostile logger");
+          });
+      assertThat(loggerSawActionInterrupt.get()).isTrue();
+      assertThat(Thread.currentThread().isInterrupted()).isTrue();
+    } finally {
+      var _ = Thread.interrupted();
+    }
+
+    // Action interrupts on a clean thread and returns normally: interrupt status remains set.
+    try {
+      Exceptions.runIsolated(() -> Thread.currentThread().interrupt(), logged::add);
+      assertThat(Thread.currentThread().isInterrupted()).isTrue();
+    } finally {
+      var _ = Thread.interrupted();
+    }
+
+    // Action throws on a clean thread; logger interrupts without throwing InterruptedException.
+    try {
+      Exceptions.runIsolated(
+          () -> {
+            throw new RuntimeException("throw");
+          },
+          failure -> Thread.currentThread().interrupt());
+      assertThat(Thread.currentThread().isInterrupted()).isTrue();
+    } finally {
+      var _ = Thread.interrupted();
+    }
+
+    // Action throws on a clean thread; logger sneaky-throws InterruptedException.
+    try {
+      Exceptions.runIsolated(
+          () -> {
+            throw new RuntimeException("throw");
+          },
+          failure -> {
+            throw Exceptions.sneakyThrow(new InterruptedException("logger ie"));
+          });
+      assertThat(Thread.currentThread().isInterrupted()).isTrue();
+    } finally {
+      var _ = Thread.interrupted();
+    }
+
+    // Action sneaky-throws InterruptedException; the interrupt is restored after logging.
+    try {
+      Exceptions.runIsolated(
+          () -> {
+            throw Exceptions.sneakyThrow(new InterruptedException("action ie"));
+          },
+          failure -> {});
+      assertThat(Thread.currentThread().isInterrupted()).isTrue();
+    } finally {
+      var _ = Thread.interrupted();
+    }
+
+    // Nothing interrupts and the logger throws a non-interruption failure: the thread stays
+    // uninterrupted whether that failure is an Error or a RuntimeException.
+    Exceptions.runIsolated(
+        () -> {
+          throw new RuntimeException("throw");
+        },
+        failure -> {
+          throw new AssertionError("logger error");
+        });
+    assertThat(Thread.currentThread().isInterrupted()).isFalse();
+    Exceptions.runIsolated(
+        () -> {
+          throw new RuntimeException("throw");
+        },
+        failure -> {
+          throw new IllegalStateException("logger runtime failure");
+        });
+    assertThat(Thread.currentThread().isInterrupted()).isFalse();
   }
 }

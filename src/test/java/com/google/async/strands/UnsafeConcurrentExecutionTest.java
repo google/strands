@@ -23,9 +23,16 @@ import static org.junit.Assert.assertThrows;
 import static org.junit.Assume.assumeTrue;
 
 import com.google.common.util.concurrent.ListenableFuture;
+import com.google.common.util.concurrent.Uninterruptibles;
+import java.time.Duration;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.ForkJoinPool;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.LockSupport;
+import org.jspecify.annotations.Nullable;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -98,5 +105,107 @@ public class UnsafeConcurrentExecutionTest {
     });
     assertThat(ran.await(5, SECONDS)).isTrue();
     assertThat(executingThread.get()).isNotSameInstanceAs(caller);
+  }
+
+  @Test
+  public void sequentialExecutor_underUnsafeProperty_runsHooksInlineAndWaitsForActiveWorker()
+      throws Exception {
+    ExecutorService pool =
+        Executors.newSingleThreadExecutor(r -> {
+          Thread t = new Thread(r, "unsafe-seq-carrier");
+          t.setDaemon(true);
+          return t;
+        });
+    CountDownLatch workerEntered = new CountDownLatch(1);
+    CountDownLatch releaseWorker = new CountDownLatch(1);
+    AtomicBoolean workerExited = new AtomicBoolean(false);
+    AtomicBoolean queuedTurnRan = new AtomicBoolean(false);
+    AtomicBoolean inlineHookRan = new AtomicBoolean(false);
+    AtomicBoolean closeSawWorkerExited = new AtomicBoolean(false);
+    AtomicBoolean postHookRan = new AtomicBoolean(false);
+    AtomicReference<@Nullable Thread> closeThread = new AtomicReference<>();
+    AtomicReference<@Nullable Throwable> workerError = new AtomicReference<>();
+
+    SequentialExecutor executor = new SequentialExecutor(pool);
+    Thread terminator = null;
+    try {
+      executor.execute(() -> {
+        workerEntered.countDown();
+        try {
+          assertThat(releaseWorker.await(5, SECONDS)).isTrue();
+        } catch (Throwable t) {
+          if (t instanceof InterruptedException) {
+            Thread.currentThread().interrupt();
+          }
+          workerError.compareAndSet(null, t);
+        } finally {
+          workerExited.set(true);
+        }
+      });
+      assertThat(workerEntered.await(5, SECONDS)).isTrue();
+      // Enqueue a queued peer so terminateFromLastVirtualThread's inline path must clear queue.
+      assertThat(executor.tryExecuteCallbackTurn(() -> queuedTurnRan.set(true))).isTrue();
+
+      // Under ALLOW_UNSAFE, runAfterCurrentVirtualThread runs inline immediately even while
+      // permitHeld == true.
+      executor.runAfterCurrentVirtualThread(() -> inlineHookRan.set(true));
+      assertThat(inlineHookRan.get()).isTrue();
+
+      // Under ALLOW_UNSAFE, terminateFromLastVirtualThread runs inline and waits (waitForWorker =
+      // true) until drainQueue() clears permitHeld and unparks drainWaiter.
+      terminator =
+          Thread.ofPlatform()
+              .daemon(true)
+              .start(() -> {
+                try {
+                  executor.terminateFromLastVirtualThread(
+                      () -> {
+                        closeThread.set(Thread.currentThread());
+                        closeSawWorkerExited.set(workerExited.get());
+                      },
+                      () -> postHookRan.set(true));
+                } catch (Throwable t) {
+                  workerError.compareAndSet(null, t);
+                }
+              });
+      long startNanos = System.nanoTime();
+      long timeoutNanos = SECONDS.toNanos(5);
+      while (terminator.isAlive()
+          && terminator.getState() != Thread.State.WAITING
+          && (System.nanoTime() - startNanos) < timeoutNanos) {
+        LockSupport.parkNanos(100_000L);
+      }
+      if (terminator.getState() != Thread.State.WAITING && workerError.get() != null) {
+        throw new AssertionError("Terminator failed before parking", workerError.get());
+      }
+      assertThat(terminator.getState()).isEqualTo(Thread.State.WAITING);
+      assertThat(closeThread.get()).isNull();
+      assertThat(postHookRan.get()).isFalse();
+
+      releaseWorker.countDown();
+      boolean joined = terminator.join(Duration.ofSeconds(5));
+      if (!joined && workerError.get() != null) {
+        throw new AssertionError("Terminator failed", workerError.get());
+      }
+      assertThat(joined).isTrue();
+      assertThat(terminator.isAlive()).isFalse();
+      pool.shutdown();
+      assertThat(pool.awaitTermination(5, SECONDS)).isTrue();
+    } finally {
+      releaseWorker.countDown();
+      if (terminator != null) {
+        Uninterruptibles.joinUninterruptibly(terminator, Duration.ofSeconds(5));
+      }
+      pool.shutdownNow();
+      var _ = Uninterruptibles.awaitTerminationUninterruptibly(pool, 5, SECONDS);
+    }
+    if (workerError.get() != null) {
+      throw new AssertionError("Terminator failed", workerError.get());
+    }
+    assertThat(queuedTurnRan.get()).isFalse();
+    assertThat(executor.tryExecuteCallbackTurn(() -> {})).isFalse();
+    assertThat(closeThread.get()).isSameInstanceAs(terminator);
+    assertThat(closeSawWorkerExited.get()).isTrue();
+    assertThat(postHookRan.get()).isTrue();
   }
 }
