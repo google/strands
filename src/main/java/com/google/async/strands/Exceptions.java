@@ -98,6 +98,10 @@ final class Exceptions {
    * primary}'s cause chain) and attaches the normalized result and any stripped-wrapper suppressed
    * entries flat onto {@code primary}, deduplicated by identity, cycle-safe, and skipping
    * candidates already present on {@code primary}'s cause chain.
+   *
+   * <p>Note: Intentionally mirrored in {@code com.google.async.strands.testing.TestingExceptions}
+   * because the testing artifact lives in a separate JPMS/JAR package; keep both implementations in
+   * lockstep.
    */
   // Reference identity is intentional: Throwable self-suppression is by object identity.
   @SuppressWarnings("ReferenceEquality")
@@ -204,13 +208,13 @@ final class Exceptions {
    * <ul>
    *   <li>When the unwrapped failure has suppression disabled, the carried entries are dropped
    *       rather than escalated separately. That is what {@link #unwrap} and try-with-resources
-   *       already do, and escalating them here would make a shutting-down scope report
-   *       differently from an open one.
+   *       already do, and escalating them here would make a shutting-down scope report differently
+   *       from an open one.
    *   <li>A failure that an absorbed interrupt carries directly, and that the wrapper of another
    *       escalated failure also carries, is both escalated on its own and attached to that other
-   *       failure. Each report is correct for the path it came by; reconciling them would make
-   *       the result depend on traversal order, for a shape that needs the same exception
-   *       suppressed in two places.
+   *       failure. Each report is correct for the path it came by; reconciling them would make the
+   *       result depend on traversal order, for a shape that needs the same exception suppressed in
+   *       two places.
    * </ul>
    */
   static void escalateUnwindingFailure(
@@ -263,9 +267,9 @@ final class Exceptions {
      * form a cycle.
      *
      * @param alreadyDrained wrappers whose suppressed entries the caller has already put on {@code
-     *     worklist}. A carried entry that leads back through one of them must not drain it a
-     *     second time, which would attach its entries ahead of their turn and so in a different
-     *     order than {@link #unwrap} does.
+     *     worklist}. A carried entry that leads back through one of them must not drain it a second
+     *     time, which would attach its entries ahead of their turn and so in a different order than
+     *     {@link #unwrap} does.
      */
     void attachOnto(
         Throwable stopCause, ArrayDeque<Throwable> worklist, List<Throwable> alreadyDrained) {

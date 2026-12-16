@@ -20,7 +20,10 @@ package(default_testonly = True)
 junit4_test_suites(
     name = "gen_tests",
     srcs = glob(
-        ["*.java"],
+        [
+            "*.java",
+            "testing/*.java",
+        ],
         exclude = [
             "ReflectionVirtualThreadTest.java",
             "UnsafeConcurrentExecutionTest.java",
