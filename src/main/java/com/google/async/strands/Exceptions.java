@@ -18,6 +18,7 @@ package com.google.async.strands;
 
 import static java.util.Objects.requireNonNull;
 
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Sets;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -33,7 +34,9 @@ import org.jspecify.annotations.Nullable;
  * <p>Suppressed entries carried on stripped {@link FailedTaskException} / {@link
  * ExecutionException} wrappers are transferred flat onto the destination exception without mutating
  * intermediate exceptions; application-attached suppressed entries and cause chains on non-wrapper
- * exceptions remain untouched.
+ * exceptions remain untouched. The unwinding helpers ({@link #attachUnwindingFailure} and {@link
+ * #escalateUnwindingFailure}) apply the same normalization while absorbing {@link
+ * InterruptedException}s.
  *
  * <p>Design assumptions (intentional scope boundary): assumes non-hostile {@link Throwable}
  * implementations (not throwing from {@link Throwable#getCause()}) and no concurrent cross-thread
@@ -65,7 +68,11 @@ final class Exceptions {
     List<Throwable> strippedWrappers = new ArrayList<>(2);
     Throwable root =
         stripWrappers(
-            throwable, includeExecutionException, /* stopNodes= */ null, strippedWrappers);
+            throwable,
+            includeExecutionException,
+            /* stopNodes= */ null,
+            /* absorbInterrupted= */ false,
+            strippedWrappers);
     if (!strippedWrappers.isEmpty()) {
       ArrayDeque<Throwable> worklist = new ArrayDeque<>();
       Set<Throwable> drainedWrappers = Sets.newIdentityHashSet();
@@ -123,6 +130,228 @@ final class Exceptions {
       addSuppressedSafe(primary, secondary);
     }
     return primary;
+  }
+
+  /**
+   * Processes an unwinding or cleanup failure against a specialized {@code stopCause}: absorbs
+   * {@link InterruptedException} (restoring the thread's interrupted status before returning),
+   * strips outer {@link FailedTaskException} and {@link ExecutionException} wrappers with non-null
+   * causes, recursively drains suppressed entries only from stripped wrappers and absorbed {@link
+   * InterruptedException}s (leaving {@link InterruptedException#getCause()} and other non-wrappers
+   * untouched), and attaches non-interruption failures flat onto {@code stopCause}, deduplicated by
+   * identity and cycle-safe.
+   *
+   * <p>{@code stopCause} and entries on {@code stopCause}'s cause chain are neither stripped nor
+   * drained, though encountering an {@link InterruptedException} on {@code stopCause}'s cause chain
+   * still restores thread interruption.
+   *
+   * <p>Pass {@code unwinding} as it was thrown. Once {@link #unwrap} or {@link #combineFailures}
+   * has moved a wrapper-carried {@link InterruptedException} onto the failure, it is
+   * indistinguishable from an application-attached entry and is left in place: not absorbed, and
+   * the interrupted status is not restored for it.
+   */
+  static void attachUnwindingFailure(Throwable stopCause, Throwable unwinding) {
+    requireNonNull(stopCause, "stopCause");
+    requireNonNull(unwinding, "unwinding");
+    if (unwinding instanceof InterruptedException) {
+      if (unwinding.getSuppressed().length == 0) {
+        Thread.currentThread().interrupt();
+        return;
+      }
+    } else if (!isWrapper(unwinding, /* includeExecutionException= */ true)) {
+      attachIfSafe(stopCause, unwinding);
+      return;
+    }
+    UnwindingTraversal traversal = new UnwindingTraversal();
+    try {
+      ArrayDeque<Throwable> worklist = new ArrayDeque<>();
+      worklist.push(unwinding);
+      traversal.attachOnto(stopCause, worklist, /* alreadyDrained= */ ImmutableList.of());
+    } finally {
+      traversal.restoreInterrupt();
+    }
+  }
+
+  /**
+   * Escalates an unwinding or cleanup failure that has no receiver to {@code handler} with {@code
+   * source}, under passive hook isolation.
+   *
+   * <p>{@code unwinding} is normalized the way {@link #unwrap} normalizes it, so {@code handler}
+   * sees the same failure whether the scope is open or shutting down: outer {@link
+   * FailedTaskException} and {@link ExecutionException} wrappers are stripped, the suppressed
+   * entries they carried are attached flat onto the unwrapped failure (deduplicated by identity and
+   * cycle-safe), and that failure is escalated once. Unlike {@link #unwrap}, {@link
+   * InterruptedException}s are absorbed rather than delivered:
+   *
+   * <ul>
+   *   <li>An {@link InterruptedException} among the carried entries is dropped, and the entries
+   *       suppressed on it are attached in its place.
+   *   <li>If the unwrapped failure is itself an {@link InterruptedException}, nothing survives to
+   *       attach to, so each entry suppressed on it or on its stripped wrappers is escalated
+   *       independently by these same rules, with at most one escalation per failure.
+   * </ul>
+   *
+   * <p>The thread's interrupted status is restored only after every {@code handler} invocation has
+   * returned, so handlers never observe traversal-order-dependent interruption. {@link
+   * InterruptedException#getCause()} and other non-wrappers are left untouched.
+   *
+   * <p>As with {@link #attachUnwindingFailure}, pass {@code unwinding} as it was thrown rather than
+   * after {@link #unwrap} or {@link #combineFailures}.
+   *
+   * <p>Scope boundaries:
+   *
+   * <ul>
+   *   <li>When the unwrapped failure has suppression disabled, the carried entries are dropped
+   *       rather than escalated separately. That is what {@link #unwrap} and try-with-resources
+   *       already do, and escalating them here would make a shutting-down scope report
+   *       differently from an open one.
+   *   <li>A failure that an absorbed interrupt carries directly, and that the wrapper of another
+   *       escalated failure also carries, is both escalated on its own and attached to that other
+   *       failure. Each report is correct for the path it came by; reconciling them would make
+   *       the result depend on traversal order, for a shape that needs the same exception
+   *       suppressed in two places.
+   * </ul>
+   */
+  static void escalateUnwindingFailure(
+      Environment.UnhandledExceptionHandler handler,
+      Environment.UnhandledSource source,
+      Throwable unwinding) {
+    requireNonNull(handler, "handler");
+    requireNonNull(source, "source");
+    requireNonNull(unwinding, "unwinding");
+    if (unwinding instanceof InterruptedException) {
+      if (unwinding.getSuppressed().length == 0) {
+        Thread.currentThread().interrupt();
+        return;
+      }
+    } else if (!isWrapper(unwinding, /* includeExecutionException= */ true)) {
+      Environment.reportUnhandledException(handler, source, unwinding);
+      return;
+    }
+    UnwindingTraversal traversal = new UnwindingTraversal();
+    try {
+      // Collect before reporting so that a failure reached through several wrappers is escalated
+      // once, carrying every wrapper's entries. reportUnhandledException unwraps again, which is a
+      // no-op on these already normalized failures.
+      for (Throwable failure : traversal.collectSurvivingFailures(unwinding)) {
+        Environment.reportUnhandledException(handler, source, failure);
+      }
+    } finally {
+      traversal.restoreInterrupt();
+    }
+  }
+
+  /**
+   * Thread-confined state for a single {@link #attachUnwindingFailure} or {@link
+   * #escalateUnwindingFailure} call. Holding the absorbed-interrupt flag here, rather than
+   * returning it, lets the entry points restore the interrupted status in a {@code finally} block
+   * even if the traversal throws.
+   */
+  private static final class UnwindingTraversal {
+    private boolean sawInterrupt;
+
+    void restoreInterrupt() {
+      if (sawInterrupt) {
+        Thread.currentThread().interrupt();
+      }
+    }
+
+    /**
+     * Drains {@code worklist}: absorbs interrupts and attaches every other normalized failure flat
+     * onto {@code stopCause}, skipping {@code stopCause}'s own cause chain and anything that would
+     * form a cycle.
+     *
+     * @param alreadyDrained wrappers whose suppressed entries the caller has already put on {@code
+     *     worklist}. A carried entry that leads back through one of them must not drain it a
+     *     second time, which would attach its entries ahead of their turn and so in a different
+     *     order than {@link #unwrap} does.
+     */
+    void attachOnto(
+        Throwable stopCause, ArrayDeque<Throwable> worklist, List<Throwable> alreadyDrained) {
+      Set<Throwable> visited = Sets.newIdentityHashSet();
+      visited.addAll(alreadyDrained);
+      Set<Throwable> stopCauseChain = causeChainOf(stopCause);
+      Set<Throwable> knownUnreachable = Sets.newIdentityHashSet();
+      List<Throwable> toAttach = new ArrayList<>();
+      while (!worklist.isEmpty()) {
+        Throwable item = worklist.pop();
+        if (visited.contains(item)) {
+          continue;
+        }
+        Throwable unwrapped = item;
+        if (isWrapper(item, /* includeExecutionException= */ true)) {
+          List<Throwable> strippedWrappers = new ArrayList<>(2);
+          unwrapped =
+              stripWrappers(
+                  item,
+                  /* includeExecutionException= */ true,
+                  stopCauseChain,
+                  /* absorbInterrupted= */ true,
+                  strippedWrappers);
+          enqueueWrapperSuppressed(strippedWrappers, visited, worklist);
+        }
+        if (unwrapped instanceof InterruptedException) {
+          sawInterrupt = true;
+          // An interrupt on stopCause's cause chain stays part of stopCause and is not drained.
+          if (!stopCauseChain.contains(unwrapped) && visited.add(unwrapped)) {
+            pushInOrder(unwrapped.getSuppressed(), worklist);
+          }
+        } else if (visited.add(unwrapped)
+            && !stopCauseChain.contains(unwrapped)
+            && !isReachable(unwrapped, stopCause, knownUnreachable)) {
+          toAttach.add(unwrapped);
+        }
+      }
+      addAllSuppressedIfAbsent(stopCause, toAttach);
+    }
+
+    /**
+     * Normalizes {@code unwinding} and returns the non-interruption failures that survive, in
+     * discovery order and unique by identity. Each returned failure has had the suppressed entries
+     * of its stripped wrappers attached onto it.
+     */
+    List<Throwable> collectSurvivingFailures(Throwable unwinding) {
+      List<Throwable> survivors = new ArrayList<>();
+      Set<Throwable> visited = Sets.newIdentityHashSet();
+      ArrayDeque<Throwable> worklist = new ArrayDeque<>();
+      worklist.push(unwinding);
+      while (!worklist.isEmpty()) {
+        Throwable item = worklist.pop();
+        if (visited.contains(item)) {
+          continue;
+        }
+        List<Throwable> strippedWrappers = new ArrayList<>(2);
+        Throwable unwrapped = item;
+        if (isWrapper(item, /* includeExecutionException= */ true)) {
+          unwrapped =
+              stripWrappers(
+                  item,
+                  /* includeExecutionException= */ true,
+                  /* stopNodes= */ null,
+                  /* absorbInterrupted= */ true,
+                  strippedWrappers);
+        }
+        if (unwrapped instanceof InterruptedException) {
+          // Nothing survives to attach to, so everything suppressed on the absorbed interrupt or
+          // on its stripped wrappers becomes an independent candidate.
+          sawInterrupt = true;
+          enqueueWrapperSuppressed(strippedWrappers, visited, worklist);
+          if (visited.add(unwrapped)) {
+            pushInOrder(unwrapped.getSuppressed(), worklist);
+          }
+        } else {
+          if (visited.add(unwrapped)) {
+            survivors.add(unwrapped);
+          }
+          ArrayDeque<Throwable> carried = new ArrayDeque<>();
+          enqueueWrapperSuppressed(strippedWrappers, visited, carried);
+          if (!carried.isEmpty()) {
+            attachOnto(unwrapped, carried, strippedWrappers);
+          }
+        }
+      }
+      return survivors;
+    }
   }
 
   /**
@@ -222,6 +451,9 @@ final class Exceptions {
    * strippedWrappers}, and returns the first node that cannot be stripped: a non-wrapper, a wrapper
    * with a null or self cause, a wrapper in {@code stopNodes}, or the re-entered wrapper of a pure
    * wrapper cycle.
+   *
+   * @param absorbInterrupted whether the caller discards a returned {@link InterruptedException}
+   *     instead of retaining it
    */
   // Reference identity is intentional: Throwable wrapper graphs are keyed by object identity.
   @SuppressWarnings("ReferenceEquality")
@@ -229,6 +461,7 @@ final class Exceptions {
       Throwable throwable,
       boolean includeExecutionException,
       @Nullable Set<Throwable> stopNodes,
+      boolean absorbInterrupted,
       List<Throwable> strippedWrappers) {
     Set<Throwable> visited = Sets.newIdentityHashSet();
     Throwable current = throwable;
@@ -252,7 +485,14 @@ final class Exceptions {
     // If current's cause chain re-enters a stripped wrapper (mixed wrapper/non-wrapper cycle),
     // that wrapper and its suffix remain retained on current's cause chain and must not be drained.
     // Re-entering any other visited node (a non-wrapper cause cycle) leaves strippedWrappers as-is.
-    if (!strippedWrappers.isEmpty()) {
+    //
+    // None of that applies when the walk ends at an InterruptedException the caller will absorb.
+    // An absorbed interrupt is discarded rather than retained, so nothing keeps a re-entered
+    // wrapper reachable and its suppressed entries must still be drained. (An interrupt that is
+    // instead on the caller's stop chain has its whole cause chain in stopNodes, so no stripped
+    // wrapper can be re-entered from it and skipping the trim changes nothing.)
+    if (!strippedWrappers.isEmpty()
+        && !(absorbInterrupted && current instanceof InterruptedException)) {
       visited.add(current);
       for (Throwable tail = current.getCause(); tail != null; tail = tail.getCause()) {
         if (!visited.add(tail)) {
@@ -281,11 +521,15 @@ final class Exceptions {
       ArrayDeque<Throwable> worklist) {
     for (Throwable wrapper : strippedWrappers.reversed()) {
       if (drainedWrappers.add(wrapper)) {
-        Throwable[] suppressed = wrapper.getSuppressed();
-        for (int j = suppressed.length - 1; j >= 0; j--) {
-          worklist.push(suppressed[j]);
-        }
+        pushInOrder(wrapper.getSuppressed(), worklist);
       }
+    }
+  }
+
+  /** Pushes {@code items} so that they pop in array order. */
+  private static void pushInOrder(Throwable[] items, ArrayDeque<Throwable> worklist) {
+    for (int i = items.length - 1; i >= 0; i--) {
+      worklist.push(items[i]);
     }
   }
 
@@ -307,7 +551,12 @@ final class Exceptions {
       if (isWrapper(item, includeExecutionException)) {
         List<Throwable> strippedWrappers = new ArrayList<>(2);
         normalized =
-            stripWrappers(item, includeExecutionException, primaryCauseChain, strippedWrappers);
+            stripWrappers(
+                item,
+                includeExecutionException,
+                primaryCauseChain,
+                /* absorbInterrupted= */ false,
+                strippedWrappers);
         enqueueWrapperSuppressed(strippedWrappers, drainedWrappers, worklist);
       } else {
         normalized = item;
