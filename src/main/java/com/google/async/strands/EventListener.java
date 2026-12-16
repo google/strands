@@ -24,7 +24,7 @@ import com.google.errorprone.annotations.ThreadSafe;
  * explicit scopes and strands.
  *
  * <p>Listeners are strictly passive and lightweight: exceptions thrown by callbacks are isolated
- * (never affecting execution or triggering the environment's unhandled exception handler), and
+ * (never affecting execution or triggering {@link Environment#unhandledExceptionHandler()}), and
  * callbacks must not block or re-enter Strands.
  *
  * <p>All callback methods provide default no-op implementations for source and binary compatibility
