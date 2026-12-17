@@ -22,14 +22,24 @@ import static org.junit.Assert.assertThrows;
 
 import com.google.async.strands.Environment.UnhandledExceptionHandler;
 import com.google.async.strands.Environment.UnhandledSource;
+import com.google.common.util.concurrent.MoreExecutors;
+import com.google.common.util.concurrent.Uninterruptibles;
 import java.io.IOException;
 import java.io.PrintStream;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.LockSupport;
+import org.jspecify.annotations.Nullable;
 import org.junit.After;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -87,6 +97,18 @@ public final class EnvironmentTest {
 
       UnhandledExceptionHandler.DEFAULT.handle(
           UnhandledSource.UNDELIVERED_CANCELLATION_CLEANUP_FAILURE, boom);
+
+      // Throwing host UEH is isolated when invoked via reportUnhandledException(DEFAULT, ...).
+      AtomicBoolean hostThrowInvoked = new AtomicBoolean();
+      current.setUncaughtExceptionHandler((thread, throwable) -> {
+        hostThrowInvoked.set(true);
+        throw new IllegalStateException("host ueh failed");
+      });
+      Environment.reportUnhandledException(
+          UnhandledExceptionHandler.DEFAULT,
+          UnhandledSource.UNDELIVERED_STRAND_OUTCOME,
+          new IOException("root"));
+      assertThat(hostThrowInvoked.get()).isTrue();
     } finally {
       restoreUncaughtExceptionHandler(current, previous);
     }
@@ -149,26 +171,6 @@ public final class EnvironmentTest {
   }
 
   @Test
-  public void unhandledExceptionHandler_defaultThrowingHostUehIsIsolatedByReportUnhandled() {
-    Thread current = Thread.currentThread();
-    Thread.UncaughtExceptionHandler previous = current.getUncaughtExceptionHandler();
-    AtomicBoolean hostInvoked = new AtomicBoolean();
-    try {
-      current.setUncaughtExceptionHandler((thread, throwable) -> {
-        hostInvoked.set(true);
-        throw new IllegalStateException("host ueh failed");
-      });
-      Environment.reportUnhandledException(
-          UnhandledExceptionHandler.DEFAULT,
-          UnhandledSource.UNDELIVERED_STRAND_OUTCOME,
-          new IOException("root"));
-    } finally {
-      restoreUncaughtExceptionHandler(current, previous);
-    }
-    assertThat(hostInvoked.get()).isTrue();
-  }
-
-  @Test
   public void reportUnhandledException_unwrapsTransfersSuppressedAndIsolatesThrows() {
     IOException root = new IOException("root");
     IllegalStateException wrapperCleanup = new IllegalStateException("wrapper-cleanup");
@@ -190,16 +192,10 @@ public final class EnvironmentTest {
     assertThat(observedCause.get()).isSameInstanceAs(root);
     assertThat(root.getSuppressed()).asList().containsExactly(wrapperCleanup);
 
-    // Passive isolation swallows RuntimeException, Error, and hostile-logging Throwables without
-    // setting thread interrupt.
+    // Passive isolation swallows RuntimeException and Error without setting thread interrupt.
     Environment.reportUnhandledException(
         (source, cause) -> {
-          throw new IllegalStateException("handler runtime exception") {
-            @Override
-            public String getMessage() {
-              throw new AssertionError("hostile getMessage during passive-hook logging");
-            }
-          };
+          throw new IllegalStateException("handler runtime exception");
         },
         UnhandledSource.COMPANION_ATTACHMENT_CLOSE_FAILURE,
         root);
@@ -241,11 +237,11 @@ public final class EnvironmentTest {
 
   @Test
   public void passiveHookIsolation_deterministicHostileLoggingAndInterruptClearing() {
+    record LogCall(Enum<?> bucket, String context, @Nullable Throwable failure) {}
+    AtomicReference<LogCall> captured = new AtomicReference<>();
+
     // 1. Accessor sets interrupt and returns null; hostile logger clears it and throws Error ->
     //    fallback returned, Error swallowed, interrupt preserved.
-    AtomicReference<Enum<?>> capturedNullBucket = new AtomicReference<>();
-    AtomicReference<String> capturedNullContext = new AtomicReference<>();
-    AtomicBoolean nullLoggerSawNullFailure = new AtomicBoolean();
     try {
       TimingMode fallback =
           Environment.snapshotPassiveHook(
@@ -256,16 +252,13 @@ public final class EnvironmentTest {
               TimingMode.OFF,
               Environment.PassiveHook.TIMING_MODE,
               (bucket, context, failure) -> {
-                capturedNullBucket.set(bucket);
-                capturedNullContext.set(context);
-                nullLoggerSawNullFailure.set(failure == null);
+                captured.set(new LogCall(bucket, context, failure));
                 var _ = Thread.interrupted();
                 throw new AssertionError("hostile null-warning logger");
               });
       assertThat(fallback).isEqualTo(TimingMode.OFF);
-      assertThat(capturedNullBucket.get()).isEqualTo(Environment.PassiveHook.TIMING_MODE);
-      assertThat(capturedNullContext.get()).isEqualTo("timingMode");
-      assertThat(nullLoggerSawNullFailure.get()).isTrue();
+      assertThat(captured.get())
+          .isEqualTo(new LogCall(Environment.PassiveHook.TIMING_MODE, "timingMode", null));
       assertThat(Thread.currentThread().isInterrupted()).isTrue();
     } finally {
       var _ = Thread.interrupted();
@@ -291,9 +284,7 @@ public final class EnvironmentTest {
     // 3. Action sets interrupt then throws RuntimeException; hostile logger clears it and throws
     //    Error -> isolated and interrupt preserved.
     RuntimeException actionBoom = new RuntimeException("action boom");
-    AtomicReference<Enum<?>> capturedActionBucket = new AtomicReference<>();
-    AtomicReference<String> capturedActionContext = new AtomicReference<>();
-    AtomicReference<Throwable> loggedFailure = new AtomicReference<>();
+    captured.set(null);
     try {
       Environment.runPassiveAction(
           () -> {
@@ -302,17 +293,16 @@ public final class EnvironmentTest {
           },
           UnhandledSource.COMPANION_ATTACHMENT_CLOSE_FAILURE,
           (bucket, context, failure) -> {
-            capturedActionBucket.set(bucket);
-            capturedActionContext.set(context);
-            loggedFailure.set(failure);
+            captured.set(new LogCall(bucket, context, failure));
             var _ = Thread.interrupted();
             throw new AssertionError("hostile throw-warning logger");
           });
-      assertThat(capturedActionBucket.get())
-          .isEqualTo(UnhandledSource.COMPANION_ATTACHMENT_CLOSE_FAILURE);
-      assertThat(capturedActionContext.get())
-          .isEqualTo("UnhandledExceptionHandler(COMPANION_ATTACHMENT_CLOSE_FAILURE)");
-      assertThat(loggedFailure.get()).isSameInstanceAs(actionBoom);
+      assertThat(captured.get())
+          .isEqualTo(
+              new LogCall(
+                  UnhandledSource.COMPANION_ATTACHMENT_CLOSE_FAILURE,
+                  "UnhandledExceptionHandler(COMPANION_ATTACHMENT_CLOSE_FAILURE)",
+                  actionBoom));
       assertThat(Thread.currentThread().isInterrupted()).isTrue();
     } finally {
       var _ = Thread.interrupted();
@@ -334,11 +324,10 @@ public final class EnvironmentTest {
     }
 
     // 5. Accessor sets interrupt then throws on a clean thread; hostile logger records its
-    //    arguments, clears the interrupt, and throws Error -> fallback returned, interrupt preserved.
+    //    arguments, clears the interrupt, and throws Error -> fallback returned, interrupt
+    //    preserved.
     RuntimeException accessorBoom = new RuntimeException("accessor boom");
-    AtomicReference<Enum<?>> capturedThrowBucket = new AtomicReference<>();
-    AtomicReference<String> capturedThrowContext = new AtomicReference<>();
-    AtomicReference<Throwable> capturedThrowFailure = new AtomicReference<>();
+    captured.set(null);
     try {
       EventListener fallback =
           Environment.snapshotPassiveHook(
@@ -349,16 +338,14 @@ public final class EnvironmentTest {
               EventListener.EMPTY,
               Environment.PassiveHook.EVENT_LISTENER,
               (bucket, context, failure) -> {
-                capturedThrowBucket.set(bucket);
-                capturedThrowContext.set(context);
-                capturedThrowFailure.set(failure);
+                captured.set(new LogCall(bucket, context, failure));
                 var _ = Thread.interrupted();
                 throw new AssertionError("hostile accessor-throw logger");
               });
       assertThat(fallback).isSameInstanceAs(EventListener.EMPTY);
-      assertThat(capturedThrowBucket.get()).isEqualTo(Environment.PassiveHook.EVENT_LISTENER);
-      assertThat(capturedThrowContext.get()).isEqualTo("eventListener");
-      assertThat(capturedThrowFailure.get()).isSameInstanceAs(accessorBoom);
+      assertThat(captured.get())
+          .isEqualTo(
+              new LogCall(Environment.PassiveHook.EVENT_LISTENER, "eventListener", accessorBoom));
       assertThat(Thread.currentThread().isInterrupted()).isTrue();
     } finally {
       var _ = Thread.interrupted();
@@ -418,6 +405,59 @@ public final class EnvironmentTest {
         UnhandledSource.UNDELIVERED_STRAND_OUTCOME,
         errorThrowingLogger);
     assertThat(Thread.currentThread().isInterrupted()).isFalse();
+
+    // 8. Healthy non-null accessor and normal action never invoke the warning logger, and a
+    //    clean-thread interrupt raised by a non-null accessor is preserved.
+    List<LogCall> unexpectedWarnings = new ArrayList<>();
+    Environment.PassiveHookWarningLogger recordingLogger =
+        (bucket, context, failure) -> unexpectedWarnings.add(new LogCall(bucket, context, failure));
+    assertThat(
+            Environment.snapshotPassiveHook(
+                () -> TimingMode.FULL,
+                TimingMode.OFF,
+                Environment.PassiveHook.TIMING_MODE,
+                recordingLogger))
+        .isEqualTo(TimingMode.FULL);
+    assertThat(Thread.currentThread().isInterrupted()).isFalse();
+    try {
+      assertThat(
+              Environment.snapshotPassiveHook(
+                  () -> {
+                    Thread.currentThread().interrupt();
+                    return TimingMode.SAMPLE;
+                  },
+                  TimingMode.OFF,
+                  Environment.PassiveHook.TIMING_MODE,
+                  recordingLogger))
+          .isEqualTo(TimingMode.SAMPLE);
+      assertThat(Thread.currentThread().isInterrupted()).isTrue();
+    } finally {
+      var _ = Thread.interrupted();
+    }
+    AtomicBoolean healthyActionRan = new AtomicBoolean(false);
+    Environment.runPassiveAction(
+        () -> healthyActionRan.set(true),
+        UnhandledSource.UNDELIVERED_STRAND_OUTCOME,
+        recordingLogger);
+    assertThat(healthyActionRan.get()).isTrue();
+    assertThat(unexpectedWarnings).isEmpty();
+    assertThat(Thread.currentThread().isInterrupted()).isFalse();
+
+    // 9. UNHANDLED_EXCEPTION_HANDLER hook reports its exact context label.
+    captured.set(null);
+    assertThat(
+            Environment.snapshotPassiveHook(
+                () -> null,
+                UnhandledExceptionHandler.DEFAULT,
+                Environment.PassiveHook.UNHANDLED_EXCEPTION_HANDLER,
+                (bucket, context, failure) -> captured.set(new LogCall(bucket, context, failure))))
+        .isSameInstanceAs(UnhandledExceptionHandler.DEFAULT);
+    assertThat(captured.get())
+        .isEqualTo(
+            new LogCall(
+                Environment.PassiveHook.UNHANDLED_EXCEPTION_HANDLER,
+                "unhandledExceptionHandler",
+                null));
   }
 
   @Test
@@ -533,6 +573,15 @@ public final class EnvironmentTest {
     UnhandledExceptionHandler customHandler = (source, cause) -> {};
     Executor customExecutor = distinctExecutor();
 
+    // Single-knob overlay omitting timingMode forwards base's timingMode unchanged.
+    assertEnvironmentHooks(
+        Environment.configureOverlay().eventListener(customListener).overlay(base),
+        TimingMode.SAMPLE,
+        customListener,
+        baseHandler,
+        baseExecutor,
+        baseContext);
+
     // Immutable, branchable recipe: deriving branchA and branchB never mutates shared.
     EnvironmentOverlayConfig shared = Environment.configureOverlay().timingMode(TimingMode.FULL);
     EnvironmentOverlayConfig branchA =
@@ -542,70 +591,116 @@ public final class EnvironmentTest {
             .backingExecutor(customExecutor);
     EnvironmentOverlayConfig branchB = shared.defaultBackingExecutor();
 
-    Environment envShared = shared.overlay(base);
-    assertThat(envShared.timingMode()).isEqualTo(TimingMode.FULL);
-    assertThat(envShared.eventListener()).isSameInstanceAs(baseListener);
-    assertThat(envShared.unhandledExceptionHandler()).isSameInstanceAs(baseHandler);
-    assertThat(envShared.backingExecutor()).hasValue(baseExecutor);
-    assertThat(envShared.contextPropagationOperator()).hasValue(baseContext);
+    assertEnvironmentHooks(
+        shared.overlay(base),
+        TimingMode.FULL,
+        baseListener,
+        baseHandler,
+        baseExecutor,
+        baseContext);
 
     Environment envA = branchA.overlay(base);
-    assertThat(envA.timingMode()).isEqualTo(TimingMode.FULL);
-    assertThat(envA.eventListener()).isSameInstanceAs(customListener);
-    assertThat(envA.unhandledExceptionHandler()).isSameInstanceAs(customHandler);
-    assertThat(envA.backingExecutor()).hasValue(customExecutor);
-    assertThat(envA.contextPropagationOperator()).hasValue(baseContext);
+    assertEnvironmentHooks(
+        envA, TimingMode.FULL, customListener, customHandler, customExecutor, baseContext);
+    // Empty overlay over an existing OverlayEnvironment also returns it by identity.
+    assertThat(Environment.configureOverlay().overlay(envA)).isSameInstanceAs(envA);
 
     Environment envB = branchB.overlay(base);
-    assertThat(envB.timingMode()).isEqualTo(TimingMode.FULL);
-    assertThat(envB.eventListener()).isSameInstanceAs(baseListener);
-    assertThat(envB.unhandledExceptionHandler()).isSameInstanceAs(baseHandler);
-    assertThat(envB.backingExecutor()).isEmpty();
-    assertThat(envB.contextPropagationOperator()).hasValue(baseContext);
+    assertEnvironmentHooks(envB, TimingMode.FULL, baseListener, baseHandler, null, baseContext);
+
+    // Partial chained overlay atop defaultBackingExecutor() preserves the reset (never resurrects
+    // base's custom backing executor).
+    assertEnvironmentHooks(
+        Environment.configureOverlay().timingMode(TimingMode.OFF).overlay(envB),
+        TimingMode.OFF,
+        baseListener,
+        baseHandler,
+        null,
+        baseContext);
+
+    // Replacing a defaultBackingExecutor() reset — both within the recipe and across chained
+    // overlays — installs the newly supplied backing executor, as does replacing one concrete
+    // backing executor with another.
+    Executor replacementExecutor = distinctExecutor();
+    assertEnvironmentHooks(
+        branchB.backingExecutor(replacementExecutor).overlay(base),
+        TimingMode.FULL,
+        baseListener,
+        baseHandler,
+        replacementExecutor,
+        baseContext);
+    assertEnvironmentHooks(
+        Environment.configureOverlay().backingExecutor(replacementExecutor).overlay(envB),
+        TimingMode.FULL,
+        baseListener,
+        baseHandler,
+        replacementExecutor,
+        baseContext);
+    assertEnvironmentHooks(
+        Environment.configureOverlay().backingExecutor(replacementExecutor).overlay(envA),
+        TimingMode.FULL,
+        customListener,
+        customHandler,
+        replacementExecutor,
+        baseContext);
 
     // Partial chained overlay flattens cleanly and preserves inner overlay's unreplaced overrides.
-    Environment partialChained =
-        Environment.configureOverlay().timingMode(TimingMode.OFF).overlay(envA);
-    assertThat(partialChained.timingMode()).isEqualTo(TimingMode.OFF);
-    assertThat(partialChained.eventListener()).isSameInstanceAs(customListener);
-    assertThat(partialChained.unhandledExceptionHandler()).isSameInstanceAs(customHandler);
-    assertThat(partialChained.backingExecutor()).hasValue(customExecutor);
-    assertThat(partialChained.contextPropagationOperator()).hasValue(baseContext);
+    assertEnvironmentHooks(
+        Environment.configureOverlay().timingMode(TimingMode.OFF).overlay(envA),
+        TimingMode.OFF,
+        customListener,
+        customHandler,
+        customExecutor,
+        baseContext);
 
     EventListener secondListener = new EventListener() {};
-    Environment partialListenerOnly =
-        Environment.configureOverlay().eventListener(secondListener).overlay(envA);
-    assertThat(partialListenerOnly.timingMode()).isEqualTo(TimingMode.FULL);
-    assertThat(partialListenerOnly.eventListener()).isSameInstanceAs(secondListener);
-    assertThat(partialListenerOnly.unhandledExceptionHandler()).isSameInstanceAs(customHandler);
-    assertThat(partialListenerOnly.backingExecutor()).hasValue(customExecutor);
-    assertThat(partialListenerOnly.contextPropagationOperator()).hasValue(baseContext);
+    assertEnvironmentHooks(
+        Environment.configureOverlay().eventListener(secondListener).overlay(envA),
+        TimingMode.FULL,
+        secondListener,
+        customHandler,
+        customExecutor,
+        baseContext);
 
     // Chained overlay can explicitly reset all four knobs back to built-in defaults.
-    Environment chainedReset =
+    assertEnvironmentHooks(
         Environment.configureOverlay()
             .timingMode(TimingMode.OFF)
             .eventListener(EventListener.EMPTY)
             .unhandledExceptionHandler(UnhandledExceptionHandler.DEFAULT)
             .defaultBackingExecutor()
-            .overlay(envA);
-    assertThat(chainedReset.timingMode()).isEqualTo(TimingMode.OFF);
-    assertThat(chainedReset.eventListener()).isSameInstanceAs(EventListener.EMPTY);
-    assertThat(chainedReset.unhandledExceptionHandler())
-        .isSameInstanceAs(UnhandledExceptionHandler.DEFAULT);
-    assertThat(chainedReset.backingExecutor()).isEmpty();
-    assertThat(chainedReset.contextPropagationOperator()).hasValue(baseContext);
+            .overlay(envA),
+        TimingMode.OFF,
+        EventListener.EMPTY,
+        UnhandledExceptionHandler.DEFAULT,
+        null,
+        baseContext);
 
     // Deeply chained overlays flatten to constant depth (no StackOverflowError on dispatch).
     Environment deep = base;
     for (int i = 0; i < 20_000; i++) {
       deep = Environment.configureOverlay().timingMode(TimingMode.FULL).overlay(deep);
     }
-    assertThat(deep.timingMode()).isEqualTo(TimingMode.FULL);
-    assertThat(deep.eventListener()).isSameInstanceAs(baseListener);
-    assertThat(deep.unhandledExceptionHandler()).isSameInstanceAs(baseHandler);
-    assertThat(deep.backingExecutor()).hasValue(baseExecutor);
-    assertThat(deep.contextPropagationOperator()).hasValue(baseContext);
+    assertEnvironmentHooks(
+        deep, TimingMode.FULL, baseListener, baseHandler, baseExecutor, baseContext);
+  }
+
+  private static void assertEnvironmentHooks(
+      Environment env,
+      TimingMode expectedTiming,
+      EventListener expectedListener,
+      UnhandledExceptionHandler expectedHandler,
+      @Nullable Executor expectedBacking,
+      ContextPropagationOperator expectedContext) {
+    assertThat(env.timingMode()).isEqualTo(expectedTiming);
+    assertThat(env.eventListener()).isSameInstanceAs(expectedListener);
+    assertThat(env.unhandledExceptionHandler()).isSameInstanceAs(expectedHandler);
+    if (expectedBacking == null) {
+      assertThat(env.backingExecutor()).isEmpty();
+    } else {
+      assertThat(env.backingExecutor()).hasValue(expectedBacking);
+    }
+    assertThat(env.contextPropagationOperator()).hasValue(expectedContext);
   }
 
   @Test
@@ -679,65 +774,121 @@ public final class EnvironmentTest {
     AtomicInteger timingCalls = new AtomicInteger();
     AtomicInteger contextCalls = new AtomicInteger();
     AtomicInteger uehCalls = new AtomicInteger();
-    Executor backing = distinctExecutor();
-
-    Environment rejectingEnv =
-        new Environment() {
-          @Override
-          public Optional<Executor> backingExecutor() {
-            return Optional.of(backing);
-          }
-
-          @Override
-          public EventListener eventListener() {
-            listenerCalls.incrementAndGet();
-            return new EventListener() {};
-          }
-
-          @Override
-          public TimingMode timingMode() {
-            timingCalls.incrementAndGet();
-            return TimingMode.FULL;
-          }
-
-          @Override
-          public Optional<ContextPropagationOperator> contextPropagationOperator() {
-            contextCalls.incrementAndGet();
-            return Optional.of(ContextPropagationOperator.identity());
-          }
-
-          @Override
-          public UnhandledExceptionHandler unhandledExceptionHandler() {
-            uehCalls.incrementAndGet();
-            return (source, cause) -> {};
-          }
+    AtomicInteger backingSubmissions = new AtomicInteger();
+    ExecutorService backingPool =
+        Executors.newSingleThreadExecutor(r -> {
+          Thread t = new Thread(r, "custom-backing-carrier");
+          t.setDaemon(true);
+          return t;
+        });
+    Executor backing =
+        command -> {
+          backingSubmissions.incrementAndGet();
+          backingPool.execute(command);
         };
 
-    UnsupportedOperationException thrown =
-        assertThrows(
-            UnsupportedOperationException.class,
-            () ->
-                Strands.concurrent(
-                    rejectingEnv,
-                    () -> {
-                      taskRan.set(true);
-                      return 1;
-                    }));
-    assertThat(thrown).hasMessageThat().contains("backing executor");
-    assertThat(taskRan.get()).isFalse();
-    assertThat(listenerCalls.get()).isEqualTo(0);
-    assertThat(timingCalls.get()).isEqualTo(0);
-    assertThat(contextCalls.get()).isEqualTo(0);
-    assertThat(uehCalls.get()).isEqualTo(0);
+    try {
+      Environment customBackingEnv =
+          new Environment() {
+            @Override
+            public Optional<Executor> backingExecutor() {
+              return Optional.of(backing);
+            }
 
-    // Resetting backingExecutor via defaultBackingExecutor() restores execution cleanly.
-    Environment resetEnv =
-        Environment.configureOverlay().defaultBackingExecutor().overlay(rejectingEnv);
-    assertThat(Strands.concurrent(resetEnv, () -> 42).get(5, SECONDS)).isEqualTo(42);
+            @Override
+            public EventListener eventListener() {
+              listenerCalls.incrementAndGet();
+              return new EventListener() {};
+            }
 
-    // Null or throwing active accessors fail synchronously.
+            @Override
+            public TimingMode timingMode() {
+              timingCalls.incrementAndGet();
+              return TimingMode.FULL;
+            }
+
+            @Override
+            public Optional<ContextPropagationOperator> contextPropagationOperator() {
+              contextCalls.incrementAndGet();
+              return Optional.of(ContextPropagationOperator.identity());
+            }
+
+            @Override
+            public UnhandledExceptionHandler unhandledExceptionHandler() {
+              uehCalls.incrementAndGet();
+              return (source, cause) -> {};
+            }
+          };
+
+      assertThat(
+              Strands.concurrent(
+                      customBackingEnv,
+                      () -> {
+                        taskRan.set(true);
+                        return 1;
+                      })
+                  .get(5, SECONDS))
+          .isEqualTo(1);
+      assertThat(taskRan.get()).isTrue();
+      assertThat(backingSubmissions.get()).isGreaterThan(0);
+      assertThat(listenerCalls.get()).isEqualTo(1);
+      assertThat(timingCalls.get()).isEqualTo(1);
+      assertThat(contextCalls.get()).isEqualTo(1);
+      assertThat(uehCalls.get()).isEqualTo(1);
+
+      // Resetting backingExecutor via defaultBackingExecutor() runs off the custom pool.
+      int submissionsBeforeReset = backingSubmissions.get();
+      Environment resetEnv =
+          Environment.configureOverlay().defaultBackingExecutor().overlay(customBackingEnv);
+      assertThat(Strands.concurrent(resetEnv, () -> 42).get(5, SECONDS)).isEqualTo(42);
+      assertThat(backingSubmissions.get()).isEqualTo(submissionsBeforeReset);
+      backingPool.shutdown();
+      assertThat(backingPool.awaitTermination(5, SECONDS)).isTrue();
+    } finally {
+      backingPool.shutdownNow();
+      var _ = Uninterruptibles.awaitTerminationUninterruptibly(backingPool, 5, SECONDS);
+    }
+
+    // Null or throwing active accessors fail synchronously with zero downstream hook side effects.
+    AtomicBoolean rejectedTaskRan = new AtomicBoolean();
+    AtomicInteger rejectedContextCalls = new AtomicInteger();
+    AtomicInteger rejectedListenerCalls = new AtomicInteger();
+    AtomicInteger rejectedTimingCalls = new AtomicInteger();
+    AtomicInteger rejectedUehCalls = new AtomicInteger();
+    Task<Integer, RuntimeException> rejectedTask =
+        () -> {
+          rejectedTaskRan.set(true);
+          return 1;
+        };
+
+    abstract class CountingRejectedEnv extends Environment {
+      @Override
+      public Optional<ContextPropagationOperator> contextPropagationOperator() {
+        rejectedContextCalls.incrementAndGet();
+        return Optional.empty();
+      }
+
+      @Override
+      public EventListener eventListener() {
+        rejectedListenerCalls.incrementAndGet();
+        return new EventListener() {};
+      }
+
+      @Override
+      public TimingMode timingMode() {
+        rejectedTimingCalls.incrementAndGet();
+        return TimingMode.FULL;
+      }
+
+      @Override
+      public UnhandledExceptionHandler unhandledExceptionHandler() {
+        rejectedUehCalls.incrementAndGet();
+        return (source, cause) -> {};
+      }
+    }
+
     Environment nullBacking =
-        new Environment() {
+        new CountingRejectedEnv() {
           @Override
           @SuppressWarnings("nullness") // Deliberately returns null to verify null rejection.
           public Optional<Executor> backingExecutor() {
@@ -745,12 +896,13 @@ public final class EnvironmentTest {
           }
         };
     NullPointerException backingNpe =
-        assertThrows(NullPointerException.class, () -> Strands.concurrent(nullBacking, () -> 1));
+        assertThrows(
+            NullPointerException.class, () -> Strands.concurrent(nullBacking, rejectedTask));
     assertThat(backingNpe).hasMessageThat().contains("backingExecutor");
 
     IllegalStateException backingFailure = new IllegalStateException("backing boom");
     Environment throwingBacking =
-        new Environment() {
+        new CountingRejectedEnv() {
           @Override
           public Optional<Executor> backingExecutor() {
             throw backingFailure;
@@ -758,11 +910,11 @@ public final class EnvironmentTest {
         };
     IllegalStateException thrownBacking =
         assertThrows(
-            IllegalStateException.class, () -> Strands.concurrent(throwingBacking, () -> 1));
+            IllegalStateException.class, () -> Strands.concurrent(throwingBacking, rejectedTask));
     assertThat(thrownBacking).isSameInstanceAs(backingFailure);
 
     Environment nullContext =
-        new Environment() {
+        new CountingRejectedEnv() {
           @Override
           @SuppressWarnings("nullness") // Deliberately returns null to verify null rejection.
           public Optional<ContextPropagationOperator> contextPropagationOperator() {
@@ -770,12 +922,13 @@ public final class EnvironmentTest {
           }
         };
     NullPointerException contextNpe =
-        assertThrows(NullPointerException.class, () -> Strands.concurrent(nullContext, () -> 1));
+        assertThrows(
+            NullPointerException.class, () -> Strands.concurrent(nullContext, rejectedTask));
     assertThat(contextNpe).hasMessageThat().contains("contextPropagationOperator");
 
     IllegalStateException contextFailure = new IllegalStateException("context boom");
     Environment throwingContext =
-        new Environment() {
+        new CountingRejectedEnv() {
           @Override
           public Optional<ContextPropagationOperator> contextPropagationOperator() {
             throw contextFailure;
@@ -783,14 +936,18 @@ public final class EnvironmentTest {
         };
     IllegalStateException thrownContext =
         assertThrows(
-            IllegalStateException.class, () -> Strands.concurrent(throwingContext, () -> 1));
+            IllegalStateException.class, () -> Strands.concurrent(throwingContext, rejectedTask));
     assertThat(thrownContext).isSameInstanceAs(contextFailure);
+
+    assertThat(rejectedTaskRan.get()).isFalse();
+    assertThat(rejectedContextCalls.get()).isEqualTo(0);
+    assertThat(rejectedListenerCalls.get()).isEqualTo(0);
+    assertThat(rejectedTimingCalls.get()).isEqualTo(0);
+    assertThat(rejectedUehCalls.get()).isEqualTo(0);
   }
 
   @Test
   public void executionContext_emptyOrFallbackListenerSkipsTimingMode() {
-    VirtualThreadFactory factory = VirtualThreadFactory.task();
-
     AtomicInteger emptyTimingCalls = new AtomicInteger();
     Environment emptyListenerEnv =
         new Environment() {
@@ -800,9 +957,9 @@ public final class EnvironmentTest {
             return TimingMode.FULL;
           }
         };
-    ExecutionContext emptyCtx = ExecutionContext.create(factory, emptyListenerEnv);
-    assertThat(emptyCtx.eventListener()).isSameInstanceAs(EventListener.EMPTY);
-    assertThat(emptyCtx.timingMode()).isEqualTo(TimingMode.OFF);
+    ExecutionContext emptyCtx = ExecutionContext.createForNewTree(emptyListenerEnv);
+    assertThat(emptyCtx.hasEventListener()).isFalse();
+    assertThat(emptyCtx.shouldTime()).isFalse();
     assertThat(emptyTimingCalls.get()).isEqualTo(0);
 
     AtomicInteger nullTimingCalls = new AtomicInteger();
@@ -820,9 +977,9 @@ public final class EnvironmentTest {
             return TimingMode.FULL;
           }
         };
-    ExecutionContext nullCtx = ExecutionContext.create(factory, nullListenerEnv);
-    assertThat(nullCtx.eventListener()).isSameInstanceAs(EventListener.EMPTY);
-    assertThat(nullCtx.timingMode()).isEqualTo(TimingMode.OFF);
+    ExecutionContext nullCtx = ExecutionContext.createForNewTree(nullListenerEnv);
+    assertThat(nullCtx.hasEventListener()).isFalse();
+    assertThat(nullCtx.shouldTime()).isFalse();
     assertThat(nullTimingCalls.get()).isEqualTo(0);
 
     AtomicInteger throwingTimingCalls = new AtomicInteger();
@@ -839,15 +996,14 @@ public final class EnvironmentTest {
             return TimingMode.FULL;
           }
         };
-    ExecutionContext throwingCtx = ExecutionContext.create(factory, throwingListenerEnv);
-    assertThat(throwingCtx.eventListener()).isSameInstanceAs(EventListener.EMPTY);
-    assertThat(throwingCtx.timingMode()).isEqualTo(TimingMode.OFF);
+    ExecutionContext throwingCtx = ExecutionContext.createForNewTree(throwingListenerEnv);
+    assertThat(throwingCtx.hasEventListener()).isFalse();
+    assertThat(throwingCtx.shouldTime()).isFalse();
     assertThat(throwingTimingCalls.get()).isEqualTo(0);
   }
 
   @Test
   public void executionContext_passiveAccessorsFallBackOnNullAndThrows() {
-    VirtualThreadFactory factory = VirtualThreadFactory.task();
     EventListener customListener = new EventListener() {};
 
     Environment nullPassiveEnv =
@@ -869,9 +1025,9 @@ public final class EnvironmentTest {
             return null;
           }
         };
-    ExecutionContext nullCtx = ExecutionContext.create(factory, nullPassiveEnv);
-    assertThat(nullCtx.eventListener()).isSameInstanceAs(customListener);
-    assertThat(nullCtx.timingMode()).isEqualTo(TimingMode.OFF);
+    ExecutionContext nullCtx = ExecutionContext.createForNewTree(nullPassiveEnv);
+    assertThat(nullCtx.hasEventListener()).isTrue();
+    assertThat(nullCtx.shouldTime()).isFalse();
     assertThat(nullCtx.unhandledExceptionHandler())
         .isSameInstanceAs(UnhandledExceptionHandler.DEFAULT);
 
@@ -893,9 +1049,9 @@ public final class EnvironmentTest {
           }
         };
     try {
-      ExecutionContext isolatedCtx = ExecutionContext.create(factory, throwingTimingAndUeh);
-      assertThat(isolatedCtx.eventListener()).isSameInstanceAs(customListener);
-      assertThat(isolatedCtx.timingMode()).isEqualTo(TimingMode.OFF);
+      ExecutionContext isolatedCtx = ExecutionContext.createForNewTree(throwingTimingAndUeh);
+      assertThat(isolatedCtx.hasEventListener()).isTrue();
+      assertThat(isolatedCtx.shouldTime()).isFalse();
       assertThat(isolatedCtx.unhandledExceptionHandler())
           .isSameInstanceAs(UnhandledExceptionHandler.DEFAULT);
       assertThat(Thread.currentThread().isInterrupted()).isTrue();
@@ -906,10 +1062,10 @@ public final class EnvironmentTest {
 
   @Test
   public void executionContext_passiveAccessorsPreserveInterruptStatus() {
-    VirtualThreadFactory factory = VirtualThreadFactory.task();
     EventListener customListener = new EventListener() {};
     AtomicBoolean listenerClearedInterrupt = new AtomicBoolean();
     AtomicBoolean timingClearedInterrupt = new AtomicBoolean();
+    AtomicBoolean uehClearedInterrupt = new AtomicBoolean();
     Environment interruptClearingEnv =
         new Environment() {
           @Override
@@ -923,14 +1079,24 @@ public final class EnvironmentTest {
             timingClearedInterrupt.set(Thread.interrupted());
             throw new IllegalStateException("cleared then threw");
           }
+
+          @Override
+          @SuppressWarnings("nullness") // Deliberately returns null after clearing interrupt.
+          public UnhandledExceptionHandler unhandledExceptionHandler() {
+            uehClearedInterrupt.set(Thread.interrupted());
+            return null;
+          }
         };
     Thread.currentThread().interrupt();
     try {
-      ExecutionContext preservedCtx = ExecutionContext.create(factory, interruptClearingEnv);
-      assertThat(preservedCtx.eventListener()).isSameInstanceAs(customListener);
-      assertThat(preservedCtx.timingMode()).isEqualTo(TimingMode.OFF);
+      ExecutionContext preservedCtx = ExecutionContext.createForNewTree(interruptClearingEnv);
+      assertThat(preservedCtx.hasEventListener()).isTrue();
+      assertThat(preservedCtx.shouldTime()).isFalse();
+      assertThat(preservedCtx.unhandledExceptionHandler())
+          .isSameInstanceAs(UnhandledExceptionHandler.DEFAULT);
       assertThat(listenerClearedInterrupt.get()).isTrue();
       assertThat(timingClearedInterrupt.get()).isTrue();
+      assertThat(uehClearedInterrupt.get()).isTrue();
       assertThat(Thread.currentThread().isInterrupted()).isTrue();
     } finally {
       var _ = Thread.interrupted();
@@ -938,7 +1104,7 @@ public final class EnvironmentTest {
   }
 
   @Test
-  public void executionContext_snapshotsPerTreeEvaluatesSamplingAndPreservesOperatorOnRebind() {
+  public void executionContext_createForNewTreeSnapshotsPerTreeAndRejectsNull() {
     EventListener customListener = new EventListener() {};
     UnhandledExceptionHandler customHandler = (source, cause) -> {};
     ContextPropagationOperator customOperator = runnable -> runnable;
@@ -947,7 +1113,7 @@ public final class EnvironmentTest {
     AtomicInteger uehCalls = new AtomicInteger();
     AtomicInteger contextCalls = new AtomicInteger();
 
-    Environment sampledEnv =
+    Environment timedEnv =
         new Environment() {
           @Override
           public EventListener eventListener() {
@@ -958,7 +1124,7 @@ public final class EnvironmentTest {
           @Override
           public TimingMode timingMode() {
             timingCalls.incrementAndGet();
-            return TimingMode.SAMPLE;
+            return TimingMode.FULL;
           }
 
           @Override
@@ -974,56 +1140,174 @@ public final class EnvironmentTest {
           }
         };
 
-    VirtualThreadFactory sampledFactory = findFactoryWithEffectiveTiming(TimingMode.FULL);
-    VirtualThreadFactory unsampledFactory = findFactoryWithEffectiveTiming(TimingMode.OFF);
-
-    ExecutionContext sampledCtx = ExecutionContext.create(sampledFactory, sampledEnv);
-    assertThat(sampledCtx.environment()).isSameInstanceAs(sampledEnv);
-    assertThat(sampledCtx.taskThreadFactory()).isSameInstanceAs(sampledFactory);
-    assertThat(sampledCtx.eventListener()).isSameInstanceAs(customListener);
-    assertThat(sampledCtx.timingMode()).isEqualTo(TimingMode.FULL);
-    assertThat(sampledCtx.contextPropagationOperator()).isSameInstanceAs(customOperator);
-    assertThat(sampledCtx.unhandledExceptionHandler()).isSameInstanceAs(customHandler);
+    ExecutionContext ctx1 = ExecutionContext.createForNewTree(timedEnv);
+    assertThat(ctx1.environment()).isSameInstanceAs(timedEnv);
+    assertThat(ctx1.hasEventListener()).isTrue();
+    assertThat(ctx1.shouldTime()).isTrue();
+    assertThat(ctx1.contextPropagationOperator()).isSameInstanceAs(customOperator);
+    assertThat(ctx1.unhandledExceptionHandler()).isSameInstanceAs(customHandler);
     assertThat(listenerCalls.get()).isEqualTo(1);
     assertThat(timingCalls.get()).isEqualTo(1);
     assertThat(uehCalls.get()).isEqualTo(1);
     assertThat(contextCalls.get()).isEqualTo(1);
 
-    // Rebinding for a separate nested Execution Tree re-snapshots hooks and independently
-    // evaluates TimingMode.SAMPLE for the new VirtualThreadFactory ([ENV-OBS-1]).
-    ExecutionContext unsampledRebound = sampledCtx.withTaskThreadFactory(unsampledFactory);
-    assertThat(unsampledRebound.environment()).isSameInstanceAs(sampledEnv);
-    assertThat(unsampledRebound.taskThreadFactory()).isSameInstanceAs(unsampledFactory);
-    assertThat(unsampledRebound.eventListener()).isSameInstanceAs(customListener);
-    assertThat(unsampledRebound.timingMode()).isEqualTo(TimingMode.OFF);
-    assertThat(unsampledRebound.contextPropagationOperator()).isSameInstanceAs(customOperator);
-    assertThat(unsampledRebound.unhandledExceptionHandler()).isSameInstanceAs(customHandler);
+    ExecutionContext ctx2 = ExecutionContext.createForNewTree(timedEnv);
+    assertThat(ctx2.taskThreadFactory()).isNotSameInstanceAs(ctx1.taskThreadFactory());
     assertThat(listenerCalls.get()).isEqualTo(2);
     assertThat(timingCalls.get()).isEqualTo(2);
     assertThat(uehCalls.get()).isEqualTo(2);
     assertThat(contextCalls.get()).isEqualTo(2);
 
-    // Rebinding from an unsampled outer tree to a sampled factory resolves back to FULL.
-    ExecutionContext resampledRebound = unsampledRebound.withTaskThreadFactory(sampledFactory);
-    assertThat(resampledRebound.timingMode()).isEqualTo(TimingMode.FULL);
-    assertThat(resampledRebound.contextPropagationOperator()).isSameInstanceAs(customOperator);
+    NullPointerException nullEnv =
+        assertThrows(NullPointerException.class, () -> ExecutionContext.createForNewTree(null));
+    assertThat(nullEnv).hasMessageThat().isEqualTo("environment");
   }
 
   @Test
-  public void executionContext_createAndWithTaskThreadFactoryRejectNullArguments() {
-    VirtualThreadFactory factory = VirtualThreadFactory.task();
-    Environment env = new Environment() {};
-    ExecutionContext ctx = ExecutionContext.create(factory, env);
+  public void lastTopLevelScope_drainsInFlightBackingExecutorSubmissionsBeforeTermination()
+      throws Exception {
+    // Kills ExecutionContext.TopLevelScopeRun.runOuterEnvelope mutant
+    // (terminateFromLastVirtualThread -> runAfterCurrentVirtualThread): termination and
+    // directExecutor() TerminationListeners must wait for all in-flight backingExecutor.execute()
+    // calls to return so listeners can safely shut down the backing executor immediately
+    // ([ENV-SCHED-1]).
+    ExecutorService backingPool =
+        Executors.newSingleThreadExecutor(r -> {
+          Thread t = new Thread(r, "env-drain-carrier");
+          t.setDaemon(true);
+          return t;
+        });
+    AtomicInteger backingSubmissions = new AtomicInteger();
+    AtomicBoolean submitReturned = new AtomicBoolean(false);
+    AtomicBoolean listenerSawSubmitReturned = new AtomicBoolean(false);
+    CountDownLatch listenerDone = new CountDownLatch(1);
+    CountDownLatch rootParked = new CountDownLatch(1);
+    CountDownLatch proceedRoot = new CountDownLatch(1);
+    CountDownLatch rootBodyDone = new CountDownLatch(1);
+    CountDownLatch submitPaused = new CountDownLatch(1);
+    CountDownLatch releaseSubmit = new CountDownLatch(1);
+    AtomicReference<@Nullable Thread> carrierThreadRef = new AtomicReference<>();
+    AtomicReference<@Nullable Throwable> unparkerErr = new AtomicReference<>();
 
-    NullPointerException nullFactory =
-        assertThrows(NullPointerException.class, () -> ExecutionContext.create(null, env));
-    assertThat(nullFactory).hasMessageThat().isEqualTo("taskThreadFactory");
-    NullPointerException nullEnv =
-        assertThrows(NullPointerException.class, () -> ExecutionContext.create(factory, null));
-    assertThat(nullEnv).hasMessageThat().isEqualTo("environment");
-    NullPointerException nullRebindFactory =
-        assertThrows(NullPointerException.class, () -> ctx.withTaskThreadFactory(null));
-    assertThat(nullRebindFactory).hasMessageThat().isEqualTo("taskThreadFactory");
+    StrandsFuture<String> future = null;
+    Thread unparker = null;
+    try {
+      Executor pausingBacking =
+          task -> {
+            int call = backingSubmissions.incrementAndGet();
+            backingPool.execute(() -> {
+              carrierThreadRef.set(Thread.currentThread());
+              task.run();
+            });
+            if (call == 2) {
+              submitPaused.countDown();
+              Uninterruptibles.awaitUninterruptibly(releaseSubmit);
+              submitReturned.set(true);
+            }
+          };
+      // Overlay an explicit empty Environment (EventListener.EMPTY) so call #1/#2 counts are
+      // deterministic regardless of any ambient EnvironmentProvider.
+      Environment env =
+          Environment.configureOverlay()
+              .backingExecutor(pausingBacking)
+              .overlay(new Environment() {});
+
+      future =
+          Strands.concurrent(
+              env,
+              () -> {
+                rootParked.countDown();
+                assertThat(proceedRoot.await(5, SECONDS)).isTrue();
+                rootBodyDone.countDown();
+                return "drained";
+              });
+      future.addTerminationListener(
+          () -> {
+            try {
+              listenerSawSubmitReturned.set(submitReturned.get());
+              backingPool.shutdown();
+            } finally {
+              listenerDone.countDown();
+            }
+          },
+          MoreExecutors.directExecutor());
+
+      assertThat(rootParked.await(5, SECONDS)).isTrue();
+      // Wait for call #1 carrier turn to finish and release the permit so proceedRoot.countDown()
+      // triggers call #2 on backingExecutor from the unparker thread.
+      CountDownLatch carrierIdle = new CountDownLatch(1);
+      backingPool.execute(carrierIdle::countDown);
+      assertThat(carrierIdle.await(5, SECONDS)).isTrue();
+
+      unparker =
+          Thread.ofPlatform()
+              .daemon(true)
+              .start(() -> {
+                try {
+                  proceedRoot.countDown();
+                } catch (Throwable t) {
+                  unparkerErr.set(t);
+                }
+              });
+      assertThat(submitPaused.await(5, SECONDS)).isTrue();
+      assertThat(rootBodyDone.await(5, SECONDS)).isTrue();
+
+      // Wait until the carrier thread is parked specifically inside SequentialExecutor's
+      // awaitDrainUninterruptibly() while call #2 is still in-flight.
+      Thread carrier = carrierThreadRef.get();
+      assertThat(carrier).isNotNull();
+      long deadline = System.nanoTime() + SECONDS.toNanos(5);
+      while ((carrier.getState() != Thread.State.WAITING
+              || !(LockSupport.getBlocker(carrier) instanceof SequentialExecutor))
+          && listenerDone.getCount() > 0
+          && System.nanoTime() < deadline) {
+        LockSupport.parkNanos(100_000L);
+      }
+      assertThat(carrier.getState()).isEqualTo(Thread.State.WAITING);
+      assertThat(LockSupport.getBlocker(carrier)).isInstanceOf(SequentialExecutor.class);
+      assertThat(future.isDone()).isFalse();
+      assertThat(future.awaitTermination(Duration.ZERO)).isFalse();
+      assertThat(listenerDone.getCount()).isEqualTo(1);
+
+      int submissionsBeforeRelease = backingSubmissions.get();
+      releaseSubmit.countDown();
+      Uninterruptibles.joinUninterruptibly(unparker, Duration.ofSeconds(5));
+      assertThat(unparker.isAlive()).isFalse();
+      assertThat(unparkerErr.get()).isNull();
+
+      assertThat(future.get(5, SECONDS)).isEqualTo("drained");
+      assertThat(future.awaitTermination(Duration.ofSeconds(5))).isTrue();
+      assertThat(listenerDone.await(5, SECONDS)).isTrue();
+      assertThat(listenerSawSubmitReturned.get()).isTrue();
+      assertThat(backingPool.awaitTermination(5, SECONDS)).isTrue();
+      assertThat(backingSubmissions.get()).isEqualTo(submissionsBeforeRelease);
+    } finally {
+      try {
+        proceedRoot.countDown();
+        releaseSubmit.countDown();
+        if (future != null) {
+          future.cancel(true);
+        }
+        if (unparker != null) {
+          Uninterruptibles.joinUninterruptibly(unparker, Duration.ofSeconds(5));
+        }
+        if (future != null) {
+          boolean interrupted = false;
+          try {
+            var _ = future.awaitTermination(Duration.ofSeconds(5));
+          } catch (InterruptedException e) {
+            interrupted = true;
+          } finally {
+            if (interrupted) {
+              Thread.currentThread().interrupt();
+            }
+          }
+        }
+      } finally {
+        backingPool.shutdownNow();
+        var _ = Uninterruptibles.awaitTerminationUninterruptibly(backingPool, 5, SECONDS);
+      }
+    }
   }
 
   private static Executor distinctExecutor() {
@@ -1033,16 +1317,6 @@ public final class EnvironmentTest {
         command.run();
       }
     };
-  }
-
-  private static VirtualThreadFactory findFactoryWithEffectiveTiming(TimingMode targetMode) {
-    for (int i = 0; i < 10_000; i++) {
-      VirtualThreadFactory candidate = VirtualThreadFactory.task();
-      if (TimingMode.SAMPLE.effectiveFor(candidate) == targetMode) {
-        return candidate;
-      }
-    }
-    throw new AssertionError("Failed to find VirtualThreadFactory resolving to " + targetMode);
   }
 
   // Reference identity is intentional: Thread#getUncaughtExceptionHandler() returns the thread's

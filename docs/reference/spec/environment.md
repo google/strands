@@ -40,9 +40,13 @@ by its owning invariant:
 
 * **Passive Hook (Passive Hook Isolation)**: Strictly observational or reactive
   — cannot affect Strands execution, state transitions, outcomes, or
-  `[CORE-SCOPE-2]` joins. Any exception raised by a Passive Hook is caught and
+  `[CORE-SCOPE-2]` joins, and must not self-interrupt or throw
+  `InterruptedException`. Any exception raised by a Passive Hook is caught and
   isolated (never propagating to callers and never triggering `[ENV-ERR-1]`)
-  while preserving the current thread's interrupted condition if set.
+  while preserving the current thread's interrupted condition (both pre-existing
+  and concurrently delivered interrupts, so concurrent Strands cancellation
+  interrupts are never dropped). Isolation traps thrown exceptions only and does
+  not isolate shared global or thread state.
 * **Active Hook**: Participates in execution, provisioning, or teardown;
   exceptions raised by an Active Hook follow the rejection, failure, or
   escalation rules explicitly defined by its owning invariant.
@@ -240,6 +244,8 @@ event set.)*
   (**Created → [Active Entry] → Completed**, including for bridged External
   Execution completing on external threads), and **Completed** emits
   synchronously **before** completion visibility (`[CORE-EXEC-3]` #2 / #4).
+  Relative ordering between **Completed** and `[ENV-ERR-1]` escalations is
+  unspecified (both execute synchronously before *Terminated* visibility).
 * **Per-Tree Accessor Snapshotting, Monotonic Durations & Coherent Sampling**:
   At each **Execution Tree**'s creation, Strands snapshots the Environment's
   **Lifecycle Observer** once and its **Timing Policy** at most once (may be
@@ -268,7 +274,8 @@ escalations:
   origin category and the unwrapped escalated exception (`[CORE-FAIL-1]` #2)
   without exposing live Scope or Strand handles. Escalations execute
   synchronously **before** the triggering Scope exit, **Outcome-Less Managed
-  Execution** completion, or Execution Tree *Terminated* boundary completes.
+  Execution** completion, or Execution Tree *Terminated* boundary completes
+  (relative ordering with `[ENV-OBS-1]` **Completed** events is unspecified).
 * **Default Routing**: When not explicitly configured (including in the built-in
   minimal Environment per `[ENV-DEFAULT-2]`), escalations route to host JVM
   uncaught-exception handling under `[ENV-HOOK-1]` **Passive Hook Isolation**

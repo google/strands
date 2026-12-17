@@ -122,6 +122,35 @@ final class Exceptions {
   }
 
   /**
+   * Batched variant of {@link #addSuppressedSafe(Throwable, Throwable)} that normalizes and
+   * attaches {@code secondaries} onto {@code primary} in order using a single O(N) suppression pass
+   * rather than re-scanning {@code primary.getSuppressed()} per element.
+   */
+  // Reference identity is intentional: Throwable self-suppression is by object identity.
+  @SuppressWarnings("ReferenceEquality")
+  static void addAllSuppressedSafe(Throwable primary, List<Throwable> secondaries) {
+    requireNonNull(primary, "primary");
+    requireNonNull(secondaries, "secondaries");
+    int size = secondaries.size();
+    if (size == 0) {
+      return;
+    }
+    if (size == 1) {
+      addSuppressedSafe(primary, secondaries.get(0));
+      return;
+    }
+    ArrayDeque<Throwable> worklist = new ArrayDeque<>(size);
+    for (int i = size - 1; i >= 0; i--) {
+      Throwable secondary = requireNonNull(secondaries.get(i), "secondary");
+      if (secondary != primary) {
+        worklist.push(secondary);
+      }
+    }
+    drainToPrimary(
+        primary, /* includeExecutionException= */ true, Sets.newIdentityHashSet(), worklist);
+  }
+
+  /**
    * Combines an optional {@code primary} and optional {@code secondary} failure: returns {@code
    * secondary} as-is when {@code primary} is {@code null}, otherwise normalizes and attaches {@code
    * secondary} onto {@code primary} via {@link #addSuppressedSafe(Throwable, Throwable)}.
@@ -156,11 +185,24 @@ final class Exceptions {
    * the interrupted status is not restored for it.
    */
   static void attachUnwindingFailure(Throwable stopCause, Throwable unwinding) {
+    attachUnwindingFailure(stopCause, unwinding, /* restoreInterrupt= */ true);
+  }
+
+  /**
+   * Variant of {@link #attachUnwindingFailure(Throwable, Throwable)} allowing deferred off-timer
+   * forwarding ({@code restoreInterrupt == false}) to absorb {@link InterruptedException} without
+   * setting the executing thread's interrupt flag so a waking waiter thread is never spuriously
+   * interrupted while genuine concurrent interrupts to the waiter remain distinguishable.
+   */
+  static void attachUnwindingFailure(
+      Throwable stopCause, Throwable unwinding, boolean restoreInterrupt) {
     requireNonNull(stopCause, "stopCause");
     requireNonNull(unwinding, "unwinding");
     if (unwinding instanceof InterruptedException) {
       if (unwinding.getSuppressed().length == 0) {
-        Thread.currentThread().interrupt();
+        if (restoreInterrupt) {
+          Thread.currentThread().interrupt();
+        }
         return;
       }
     } else if (!isWrapper(unwinding, /* includeExecutionException= */ true)) {
@@ -173,7 +215,9 @@ final class Exceptions {
       worklist.push(unwinding);
       traversal.attachOnto(stopCause, worklist, /* alreadyDrained= */ ImmutableList.of());
     } finally {
-      traversal.restoreInterrupt();
+      if (restoreInterrupt) {
+        traversal.restoreInterrupt();
+      }
     }
   }
 
@@ -239,6 +283,51 @@ final class Exceptions {
       // once, carrying every wrapper's entries. reportUnhandledException unwraps again, which is a
       // no-op on these already normalized failures.
       for (Throwable failure : traversal.collectSurvivingFailures(unwinding)) {
+        Environment.reportUnhandledException(handler, source, failure);
+      }
+    } finally {
+      traversal.restoreInterrupt();
+    }
+  }
+
+  /**
+   * Unifies and escalates a primary (Stage 3) and optional secondary (Stage 4) unwinding failure in
+   * a single {@link UnwindingTraversal}.
+   *
+   * <p>When {@code primary} unwraps to a non-interruption failure, {@code secondary} is normalized
+   * and attached flat onto it (absorbing {@link InterruptedException}s and deduplicating by
+   * identity) before escalating once. Otherwise ({@code primary} is {@code null} or unwraps to an
+   * absorbed {@link InterruptedException}), surviving non-interruption failures across both
+   * arguments are collected and deduplicated before escalating, and any absorbed interrupt is
+   * restored once in {@code finally} after all handler calls return.
+   */
+  static void escalateUnwindingFailures(
+      Environment.UnhandledExceptionHandler handler,
+      Environment.UnhandledSource source,
+      @Nullable Throwable primary,
+      @Nullable Throwable secondary) {
+    requireNonNull(handler, "handler");
+    requireNonNull(source, "source");
+    if (primary == null) {
+      if (secondary != null) {
+        escalateUnwindingFailure(handler, source, secondary);
+      }
+      return;
+    }
+    if (secondary == null) {
+      escalateUnwindingFailure(handler, source, primary);
+      return;
+    }
+    // Reference identity is intentional: identical primary/secondary escalates once.
+    @SuppressWarnings("ReferenceEquality")
+    boolean sameFailure = secondary == primary;
+    if (sameFailure) {
+      escalateUnwindingFailure(handler, source, primary);
+      return;
+    }
+    UnwindingTraversal traversal = new UnwindingTraversal();
+    try {
+      for (Throwable failure : traversal.collectSurvivingFailures(primary, secondary)) {
         Environment.reportUnhandledException(handler, source, failure);
       }
     } finally {
@@ -316,10 +405,46 @@ final class Exceptions {
      * of its stripped wrappers attached onto it.
      */
     List<Throwable> collectSurvivingFailures(Throwable unwinding) {
-      List<Throwable> survivors = new ArrayList<>();
-      Set<Throwable> visited = Sets.newIdentityHashSet();
       ArrayDeque<Throwable> worklist = new ArrayDeque<>();
       worklist.push(unwinding);
+      return drainSurvivingFailures(worklist);
+    }
+
+    /**
+     * Normalizes {@code primary} and {@code secondary} together: if {@code primary} unwraps to a
+     * non-interruption failure, attaches normalized {@code secondary} flat onto it; otherwise
+     * collects surviving failures across both in discovery order with shared identity
+     * deduplication.
+     */
+    List<Throwable> collectSurvivingFailures(Throwable primary, Throwable secondary) {
+      List<Throwable> strippedWrappers = new ArrayList<>(2);
+      Throwable unwrappedPrimary =
+          isWrapper(primary, /* includeExecutionException= */ true)
+              ? stripWrappers(
+                  primary,
+                  /* includeExecutionException= */ true,
+                  /* stopNodes= */ null,
+                  /* absorbInterrupted= */ true,
+                  strippedWrappers)
+              : primary;
+      if (!(unwrappedPrimary instanceof InterruptedException)) {
+        ArrayDeque<Throwable> carried = new ArrayDeque<>();
+        // Push secondary first (LIFO) so primary's stripped-wrapper suppressed entries attach
+        // first.
+        carried.push(secondary);
+        enqueueWrapperSuppressed(strippedWrappers, Sets.newIdentityHashSet(), carried);
+        attachOnto(unwrappedPrimary, carried, strippedWrappers);
+        return ImmutableList.of(unwrappedPrimary);
+      }
+      ArrayDeque<Throwable> worklist = new ArrayDeque<>();
+      worklist.push(secondary);
+      worklist.push(primary);
+      return drainSurvivingFailures(worklist);
+    }
+
+    private List<Throwable> drainSurvivingFailures(ArrayDeque<Throwable> worklist) {
+      List<Throwable> survivors = new ArrayList<>();
+      Set<Throwable> visited = Sets.newIdentityHashSet();
       while (!worklist.isEmpty()) {
         Throwable item = worklist.pop();
         if (visited.contains(item)) {

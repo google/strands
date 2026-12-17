@@ -36,7 +36,8 @@ import org.jspecify.annotations.Nullable;
  * over an existing environment via {@link #configureOverlay()}.
  *
  * <p>Every hook overridden on an {@code Environment} must be thread-safe, non-blocking, and must
- * not re-enter Strands.
+ * not re-enter Strands (except non-cyclic ambient-tree forwarding through {@link
+ * StrandsInterop#ambientExecutionTree(Environment)} where documented).
  */
 @ThreadSafe
 public abstract class Environment {
@@ -82,7 +83,7 @@ public abstract class Environment {
      */
     UNDELIVERED_CANCELLATION_CLEANUP_FAILURE,
 
-    /** Exception thrown when closing a tree-owned {@code StrandsInterop.Attachment}. */
+    /** Exception thrown when closing a tree-owned {@link StrandsInterop.Attachment}. */
     COMPANION_ATTACHMENT_CLOSE_FAILURE,
 
     /**
@@ -93,7 +94,7 @@ public abstract class Environment {
 
     /**
      * Non-absorbed exception escaping an outcome-less managed execution continuation slice (for
-     * example, via {@code StrandsInterop.ScopeHandle.tryDispatch(Runnable)}).
+     * example, via {@link StrandsInterop.ScopeHandle#tryDispatch(Runnable)}).
      */
     UNHANDLED_CONTINUATION_SLICE_FAILURE
   }
@@ -169,11 +170,36 @@ public abstract class Environment {
    * tree with a present backing executor fails closed with {@link IllegalStateException} if the
    * unsafe parallel override is active (checked before scheduling availability), or {@link
    * UnsupportedOperationException} otherwise if custom virtual thread scheduling is unavailable.
-   * Custom backing-executor scheduling is not yet wired, so a present backing executor currently
-   * always throws {@link UnsupportedOperationException}. Defaults to {@link Optional#empty()}.
+   * Defaults to {@link Optional#empty()}.
    */
   public Optional<Executor> backingExecutor() {
     return Optional.empty();
+  }
+
+  /**
+   * Out-of-scope-only SPI hook returning the ambient {@link StrandsInterop.ExecutionTreeHandle}
+   * bound by a host server framework into its native request/platform context, if any.
+   *
+   * <p>Invoked exclusively by {@link StrandsInterop#ambientExecutionTree()} and {@link
+   * StrandsInterop#ambientExecutionTree(Environment)} after verifying {@code !Strands.inScope()}.
+   * Cross-package delegating {@code Environment} wrappers can forward cleanly via {@code return
+   * StrandsInterop.ambientExecutionTree(delegate);}.
+   *
+   * <p>Returning {@code null} is rejected with {@link NullPointerException}. Defaults to {@link
+   * Optional#empty()}.
+   */
+  protected Optional<StrandsInterop.ExecutionTreeHandle> findAmbientExecutionTree() {
+    return Optional.empty();
+  }
+
+  /**
+   * Returns the tree-owned companion {@link StrandsInterop.AttachmentFactory} configured on this
+   * environment, or {@code null} if none is configured (in which case the process-wide default
+   * factory is consulted). A non-null factory unconditionally shadows the process-wide default
+   * factory even if its {@code create} method returns {@code null}.
+   */
+  StrandsInterop.@Nullable AttachmentFactory attachmentFactory() {
+    return null;
   }
 
   static void dispatchToHostUncaughtExceptionHandler(
@@ -218,11 +244,18 @@ public abstract class Environment {
   private static final PassiveHookWarningLogger DEFAULT_WARNING_LOGGER =
       (bucket, context, failure) -> {
         if (failure == null) {
-          logger.atWarning().atMostEvery(1, MINUTES).per(bucket).log(
-              "Environment.%s() returned null; falling back to default.", context);
+          logger
+              .atWarning()
+              .atMostEvery(1, MINUTES)
+              .per(bucket)
+              .log("Environment.%s() returned null; falling back to default.", context);
         } else {
-          logger.atWarning().atMostEvery(1, MINUTES).per(bucket).withCause(failure).log(
-              "Passive Strands hook %s threw; isolating failure.", context);
+          logger
+              .atWarning()
+              .atMostEvery(1, MINUTES)
+              .per(bucket)
+              .withCause(failure)
+              .log("Passive Strands hook %s threw; isolating failure.", context);
         }
       };
 

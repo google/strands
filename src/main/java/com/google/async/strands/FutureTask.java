@@ -16,38 +16,44 @@
 
 package com.google.async.strands;
 
-import java.util.concurrent.ExecutionException;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.Future;
 import org.jspecify.annotations.Nullable;
 
 /** A {@link AsyncStrand.CancellableTask} that wraps a {@link Future} as its task. */
 final class FutureTask<T extends @Nullable Object>
     implements AsyncStrand.CancellableTask<T, Throwable> {
-  private final Future<T> future;
+  private final Future<? extends T> future;
+  private volatile boolean cancelRequested;
 
-  FutureTask(Future<T> future) {
+  FutureTask(Future<? extends T> future) {
     this.future = future;
   }
 
   @Override
-  @SuppressWarnings("Interruption") // Propagating the interruption to the future.
+  // Implements CancellableTask<T, Throwable>; AsyncStrand explicitly handles InterruptedException.
+  @SuppressWarnings("InterruptedExceptionSwallowed")
   public T run() throws Throwable {
     try {
       return future.get();
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt(); // Restore the interrupted status
-      future.cancel(true);
       throw e;
-    } catch (ExecutionException e) {
-      // Try to unwrap since any exception we throw will be wrapped in a FailedTaskException.
-      Throwable cause = e.getCause();
-      throw cause != null ? cause : e;
+    } catch (CancellationException e) {
+      if (cancelRequested) {
+        // Expected wakeup from cancel() calling future.cancel(true) during early-termination
+        // unwinding; convert to InterruptedException so AsyncStrand absorbs it cleanly instead of
+        // attaching it as a spurious suppressed cleanup failure.
+        throw new InterruptedException();
+      }
+      throw e;
     }
   }
 
   @Override
   @SuppressWarnings("Interruption") // Propagating the interruption to the future.
   public void cancel() {
+    cancelRequested = true;
     future.cancel(true);
   }
 }

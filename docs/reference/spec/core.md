@@ -179,6 +179,13 @@ Holders in the same Execution Tree interleave **only** at Suspension Points.
   under a carrier-pinning frame on uncompleted work in the *same* Execution Tree
   **may self-deadlock** the tree (and **will permanently self-deadlock** on an
   uninterruptible **Scope** exit join waiting on uncompleted Managed Execution).
+* **Host Exception Synchronization Boundary**: Strands's own non-blocking state,
+  policy, and retention operations never synchronize on `Throwable` instances;
+  however, failure normalization and suppression (`[CORE-FAIL-1]` #2,
+  `[CORE-FAIL-4]` #1) inherit the host JVM's synchronization on `Throwable`
+  cause and suppressed lists, so holding an external monitor on a shared
+  `Throwable` undergoing normalization or suppression may act as a standard
+  monitor-wait **Suspension Point**.
 
 ### `[CORE-EXEC-3]` Sequential Memory Visibility (Happens-Before Model)
 
@@ -561,7 +568,7 @@ Scopes**, each bound to an **External Completion Handle**:
 | :--- | :--- | :---: | :--- |
 | **Non-Joining Cancellation** | — | Yes (unconditional) | Non-blocking and non-suspending: resolves the handle immediately (permanently winning over later *Terminated* resolution; `[CORE-EXEC-3]` #2 boundary case) and cooperatively interrupts the Top-Level Scope regardless of caller hint. |
 | **Termination Join** *(unbounded / bounded `>= 0`)* | Rejects null or `< 0` before inspecting termination | — | Returns immediately without suspending or checking caller interruption when already *Terminated* or on a `0`-duration non-mutating check; otherwise waits interruptibly until *Terminated* without cancelling, establishing `[CORE-EXEC-3]` #2 *happens-before* (returns a completion indicator on bounded waits for idempotent retry; clears the caller's interrupted condition on waiter interrupt). |
-| **Termination Listener** | Rejects null listener or target (§1.4) | — | Non-blocking and non-suspending registration: runs **once** after *Terminated* (immediately if already *Terminated*), establishing `[CORE-EXEC-3]` #2 *happens-before* across all paths (normal, failure, direct cancellation unwinding, Stage 1 pre-cancel, Stage 2 install failure) — contrasting with ordinary handle completion listeners, which fire immediately on direct handle cancellation before unwinding finishes while firing at *Terminated* on normal or failure completion. |
+| **Termination Listener** | Rejects null listener or target (§1.4) | — | Non-blocking and non-suspending registration: runs **once** after *Terminated* (immediately if already *Terminated*), without inheriting Strands-internal or absorbed Virtual Thread interruption state, establishing `[CORE-EXEC-3]` #2 *happens-before* across all paths (normal, failure, direct cancellation unwinding, Stage 1 pre-cancel, Stage 2 install failure) — contrasting with ordinary handle completion listeners, which fire immediately on direct handle cancellation before unwinding finishes while firing at *Terminated* on normal or failure completion. |
 | **Joining Cancellation** *(unbounded / bounded `>= 0`)* | Rejects null or `< 0` before cancelling (§1.4) | Yes (unconditional) | Performs **Non-Joining Cancellation** followed by an unbounded or bounded **Termination Join** on that handle's own backed execution (clears the caller's interrupted condition and raises interruption if interrupted while waiting, while cancellation remains in effect). |
 
 * **Unwinding Cleanup & Listener Isolation**:
@@ -572,8 +579,12 @@ Scopes**, each bound to an **External Completion Handle**:
     failure (including non-interruption suppressed failures) escalates to
     `[ENV-ERR-1]` as **Undelivered Cancellation Cleanup Failure**
     (`[CORE-FAIL-4]` #3).
-  * *Listener Exception Isolation*: Listener-dispatch exceptions are isolated so
-    remaining registered termination listeners still run.
+  * *Listener Exception Isolation*: Listener-dispatch exceptions are trapped so
+    remaining registered termination listeners still run. Isolation covers
+    thrown exceptions only; Strands does not isolate shared global or thread
+    state (such as thread-locals or caller-mutated thread interruption status)
+    across listeners executing on the same thread (for example, via a direct
+    executor).
 
 ---
 
@@ -679,7 +690,14 @@ cause per `[CORE-STRAND-1]` and `[CORE-FAIL-1]`:
 
 * **Cause Unwrapping**: External execution wrappers with a non-null cause and
   nested failure-propagation wrappers are normalized at the bridge boundary per
-  `[CORE-FAIL-1]`.
+  `[CORE-FAIL-1]`. Externally cancelled `Future`s preserve the
+  `CancellationException` thrown by `Future.get()` (including its message,
+  cause, and suppressed exceptions), synthesizing a blank
+  `CancellationException` only if `isCancelled()` is true and `get()` returns
+  normally without throwing. Compliant already-done `Future`s (`isDone() ==
+  true`) must complete immediately from `get()` without blocking (if `get()`
+  checks caller interruption first, it must clear the interrupted condition so a
+  single retry completes without looping).
 * **Upstream Cancellation Forwarding & Synchronous Finalization**: When an
   early-termination trigger first transitions a **Non-Terminal** bridged Strand
   into *Cancelling* (`[CORE-STRAND-1]` — duplicate or post-**Terminal** triggers
@@ -781,15 +799,21 @@ before **Terminal**, following `[CORE-FAIL-2]` **Blocking Wait Protocol**:
     per `[CORE-FAIL-2]`) and parks up to the non-negative **Deadline** (for `0`,
     expires immediately without suspending once confirmed non-interrupted).
     Termination vs. Deadline expiry is decided atomically: if the Strand becomes
-    **Terminal** before the Deadline fires, returns the Outcome container and
-    marks the Outcome **Delivered**; if the Deadline fires first while
-    Non-Terminal, invokes `[CORE-STRAND-1]` **Early-Termination Initiation**
-    (*Timed Out*, applying `[CORE-SCOPE-3]` **Implicit Scope-Exit Opt-Out**),
-    and returns an empty indicator without waiting for unwinding and without
-    marking the Outcome **Delivered** (even if the target becomes **Terminal**
-    synchronously during initiation or before the caller resumes). Interrupting
-    the waiting caller before Deadline expiry detaches cleanly without mutating
-    the target Strand or its policy (`[CORE-FAIL-2]`).
+    visibly **Terminal** before the Deadline fires, returns the Outcome
+    container and marks the Outcome **Delivered**; if the Deadline fires while
+    still visibly Non-Terminal, invokes `[CORE-STRAND-1]` **Early-Termination
+    Initiation** (*Timed Out*), ensures `[CORE-SCOPE-3]` **Implicit Scope-Exit
+    Opt-Out** (`Cancel and Discard`) is applied, and returns an empty indicator
+    without suspending or waiting for unwinding or pre-terminal finalization and
+    without marking the Outcome **Delivered** (even if the target commits
+    **Terminal** synchronously during initiation or before the caller resumes).
+    An empty return therefore guarantees that the Strand was not yet visibly
+    **Terminal** at expiry and that `Cancel and Discard` is set so the caller
+    may safely move on; it does not guarantee that the Strand's eventual
+    **Terminal** state will be *Timed Out* if *Cancelled*, *Scope Shutdown*, or
+    a natural outcome's pre-terminal finalization had already been claimed.
+    Interrupting the waiting caller before Deadline expiry detaches cleanly
+    without mutating the target Strand or its policy (`[CORE-FAIL-2]`).
 
 ---
 
@@ -936,8 +960,10 @@ Secondary, unwinding, and hidden failures follow three dispositions:
    `[CORE-EXEC-6]` #1 (`[CORE-SCOPE-7]`), or an **Outcome-Less Managed
    Execution** interrupted by Scope Shutdown unwinds with an
    `InterruptedException` (directly or after `[CORE-FAIL-1]` #2 unwrap
-   normalization), that exception is absorbed (restoring the thread's
-   interrupted condition), while suppressed entries carried on it (including any
+   normalization), that exception is absorbed (restoring the unwinding Virtual
+   Thread's interrupted condition while it is still executing, without leaking
+   interruption into post-exit finalization or listener dispatch), while
+   suppressed entries carried on it (including any
    transferred during unwrap normalization) are normalized per `[CORE-FAIL-1]`
    #2 and traversed recursively and cycle-safely — absorbing nested
    `InterruptedException`s while routing all non-interruption suppressed

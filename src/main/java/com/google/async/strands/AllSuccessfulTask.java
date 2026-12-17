@@ -49,6 +49,10 @@ final class AllSuccessfulTask<T extends @Nullable Object>
   }
 
   private final Strand<T>[] elements;
+  private volatile @Nullable AsyncStrand<?> owner;
+  private volatile boolean finished;
+  private volatile boolean cancelled;
+  private volatile @Nullable Strand<T> failingElement;
   private volatile @Nullable Throwable failure;
 
   AllSuccessfulTask(Strand<T>... elements) {
@@ -62,61 +66,126 @@ final class AllSuccessfulTask<T extends @Nullable Object>
     CountDownLatch done = new CountDownLatch(1);
     @SuppressWarnings("unchecked") // Array of generic type.
     T[] results = (T[]) new Object[elements.length];
+    AbstractStrand.@Nullable ListenerRegistration[] registrations =
+        new AbstractStrand.@Nullable ListenerRegistration[elements.length];
 
-    process:
-    for (int i = 0; i < elements.length; i++) {
-      int index = i;
-      AbstractStrand<T> strand = (AbstractStrand<T>) elements[i];
-      ThreadSafeRunnable onComplete =
-          () -> {
-            Result<T> result = requireNonNull(strand.result());
-            if (result.isOk()) {
-              results[index] = result.value();
-              if (pendingCount.decrementAndGet() == 0) {
-                done.countDown(); // Mark this candidate as done, and if it is the last, release.
+    try {
+      process:
+      for (int i = 0; i < elements.length; i++) {
+        int index = i;
+        AbstractStrand<T> strand = (AbstractStrand<T>) elements[i];
+        ThreadSafeRunnable onComplete =
+            () -> {
+              if (finished) {
+                return;
+              }
+              Result<T> result = requireNonNull(strand.terminalResult());
+              if (result.isOk()) {
+                results[index] = result.value();
+                if (pendingCount.decrementAndGet() == 0) {
+                  done.countDown();
+                }
+              } else {
+                @SuppressWarnings("nullness") // compareAndSet accepts null without issue.
+                boolean wonFailure = FAILURE_HANDLE.compareAndSet(this, null, result.failure());
+                if (wonFailure) {
+                  failingElement = strand;
+                  finished = true;
+                  done.countDown();
+                }
+              }
+            };
+        switch (strand.state()) {
+          case SUCCEEDED -> {
+            onComplete.run();
+            continue;
+          }
+          case FAILED, CANCELLED, TIMED_OUT, SCOPE_SHUTDOWN -> {
+            onComplete.run();
+            break process;
+          }
+          default -> {
+            AbstractStrand.ListenerRegistration reg = strand.registerListener(onComplete);
+            if (reg == null) {
+              // Race condition where the strand completed between the switch statement and now.
+              onComplete.run();
+              if (finished) {
+                break process;
               }
             } else {
-              @SuppressWarnings("nullness") // compareAndSet accepts null without issue.
-              var unused = FAILURE_HANDLE.compareAndSet(this, null, result.failure());
-              done.countDown();
+              registrations[index] = reg;
             }
-          };
-      switch (strand.state()) {
-        case SUCCEEDED -> {
-          onComplete.run();
-          continue;
-        }
-        case FAILED, CANCELLED, TIMEOUT, INTERRUPTED -> {
-          onComplete.run();
-          break process;
-        }
-        default -> {
-          if (!strand.pushCallback(onComplete)) {
-            // Race condition where the strand completed between the switch statement and now.
-            onComplete.run();
           }
         }
       }
-    }
-    // Wait for one candidate to fail or all to complete successfully.
-    try {
+      // Wait for one candidate to fail or all to complete successfully.
       done.await();
+      if (!((AbstractStrand<T>) elements[0]).scope().isOpen()) {
+        AsyncStrand<?> ownerStrand = this.owner;
+        if (ownerStrand != null) {
+          var _ = ownerStrand.initiateScopeShutdown();
+        }
+        throw new InterruptedException();
+      }
+      if (cancelled) {
+        throw new InterruptedException();
+      }
     } catch (InterruptedException e) {
-      // The current thread - not the element threads - was interrupted while waiting. Cancel the
-      // elements since they're no longer needed then propagate.
+      // The current thread - not the element threads - was interrupted while waiting. Detach
+      // listeners in finally so cancelled/shutdown elements stay undelivered for Scope Part 2
+      // Disposition; AsyncStrand invokes cancel(stopState) with the exact early-termination cause.
       Thread.currentThread().interrupt(); // Restore the interrupted status
-      cancel();
       throw e;
+    } finally {
+      finished = true;
+      closeRegistrations(registrations);
     }
     if (failure == null) {
+      for (Strand<T> element : elements) {
+        ((AbstractStrand<T>) element).markOutcomeDelivered();
+      }
       return stream(results);
     }
-    cancel();
+    Strand<T> failed = requireNonNull(failingElement);
+    ((AbstractStrand<T>) failed).markOutcomeDelivered();
+    for (Strand<T> element : elements) {
+      if (element != failed) {
+        element.cancel();
+      }
+    }
     throw requireNonNull(failure);
+  }
+
+  private static void closeRegistrations(
+      AbstractStrand.@Nullable ListenerRegistration[] registrations) {
+    for (int i = 0; i < registrations.length; i++) {
+      AbstractStrand.ListenerRegistration reg = registrations[i];
+      if (reg != null) {
+        reg.close();
+        registrations[i] = null;
+      }
+    }
+  }
+
+  @Override
+  public void bindOwner(AsyncStrand<?> owner) {
+    this.owner = owner;
   }
 
   @Override
   public void cancel() {
+    cancel(Strand.State.CANCELLED);
+  }
+
+  @Override
+  public void cancel(Strand.State stopState) {
+    cancelled = true;
+    finished = true;
+    if (stopState == Strand.State.SCOPE_SHUTDOWN) {
+      // Owning Scope Shutdown interrupts same-Scope candidates directly into SCOPE_SHUTDOWN and
+      // preserves pre-shutdown FAILED outcomes for Scope Part 2 Disposition ([COMP-RULES-1.2]).
+      return;
+    }
     for (Strand<T> element : elements) {
       element.cancel();
     }

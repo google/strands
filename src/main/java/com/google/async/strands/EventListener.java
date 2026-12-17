@@ -39,20 +39,12 @@ public interface EventListener {
    */
   long UNTIMED_NANOS = -1L;
 
-  /**
-   * Fires once when an explicit scope (top-level or lexical child scope) is created.
-   *
-   * <p>Note: Pending runtime emitter cutover from {@link #scopeOpen()}.
-   */
+  /** Fires once when an explicit scope (top-level or lexical child scope) is created. */
   default void scopeCreate() {}
 
   /**
    * Fires when an explicit scope enters the {@code Open} state (omitted on short-circuited
    * top-level scopes).
-   *
-   * <p>Note: Runtime emission is migrating from {@link #scopeOpen()} to {@link #scopeCreate()} and
-   * this callback; until that cutover completes, existing runtime emitters invoke {@link
-   * #scopeOpen()}.
    *
    * @param delayNanos queue delay in nanoseconds from {@link #scopeCreate()} to entering {@code
    *     Open} on top-level scopes when timed, or {@link #UNTIMED_NANOS} for inline child scopes and
@@ -61,10 +53,10 @@ public interface EventListener {
   default void scopeOpen(long delayNanos) {}
 
   /**
-   * Legacy zero-argument scope-open callback.
+   * Legacy zero-argument scope-open callback no longer emitted by the runtime.
    *
-   * <p>Planned to be replaced by {@link #scopeCreate()} and {@link #scopeOpen(long)} once runtime
-   * emitters cut over; retained until then so listeners continue receiving scope-open events.
+   * <p>Replaced by {@link #scopeCreate()} and {@link #scopeOpen(long)}; retained temporarily for
+   * source compatibility pending post-rewrite removal.
    */
   default void scopeOpen() {}
 
@@ -81,10 +73,10 @@ public interface EventListener {
   default void strandCreate() {}
 
   /**
-   * Legacy strand-ready callback.
+   * Legacy strand-ready callback no longer emitted by the runtime.
    *
-   * <p>Planned to be folded into {@link #strandStart(long)} once runtime emitters cut over;
-   * retained until then so listeners continue receiving create-to-ready delay.
+   * <p>Replaced by {@link #strandStart(long)}; retained temporarily for source compatibility
+   * pending post-rewrite removal.
    */
   default void strandReady(long delayNanos) {}
 
@@ -92,10 +84,6 @@ public interface EventListener {
    * Fires when an active {@link Strand} enters {@link State#RUNNING} (omitted for
    * immediate-terminal strands and {@link State#READY} strands stopped before entering {@link
    * State#RUNNING}).
-   *
-   * <p>Note: Until runtime emitters cut over from {@link #strandReady(long)}, {@code delayNanos}
-   * reflects the ready-to-start leg rather than the full {@link #strandCreate()}-to-{@link
-   * State#RUNNING} delay.
    *
    * @param delayNanos queue delay in nanoseconds from {@link #strandCreate()} to entering {@link
    *     State#RUNNING} for queued strands (starting in {@link State#READY}) when timed, or {@link

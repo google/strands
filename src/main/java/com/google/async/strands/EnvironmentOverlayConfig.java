@@ -30,7 +30,9 @@ import org.jspecify.annotations.Nullable;
  * <p>Selectively replaces or resets to built-in defaults any combination of four orthogonal policy
  * knobs ({@link TimingMode}, {@link EventListener}, {@link Environment.UnhandledExceptionHandler},
  * and {@link Environment#backingExecutor()}), while forwarding all unconfigured knobs plus the base
- * environment's {@link Environment#contextPropagationOperator()} directly to the base environment.
+ * environment's {@link Environment#contextPropagationOperator()}, {@link
+ * Environment#findAmbientExecutionTree()}, and companion {@link StrandsInterop.AttachmentFactory}
+ * directly to the base environment.
  */
 @ThreadSafe
 public final class EnvironmentOverlayConfig {
@@ -45,22 +47,25 @@ public final class EnvironmentOverlayConfig {
       };
 
   static final EnvironmentOverlayConfig EMPTY =
-      new EnvironmentOverlayConfig(null, null, null, null);
+      new EnvironmentOverlayConfig(null, null, null, null, null);
 
   private final @Nullable TimingMode timingMode;
   private final @Nullable EventListener eventListener;
   private final Environment.@Nullable UnhandledExceptionHandler unhandledExceptionHandler;
   private final @Nullable Executor backingExecutor;
+  private final StrandsInterop.@Nullable AttachmentFactory attachmentFactory;
 
   private EnvironmentOverlayConfig(
       @Nullable TimingMode timingMode,
       @Nullable EventListener eventListener,
       Environment.@Nullable UnhandledExceptionHandler unhandledExceptionHandler,
-      @Nullable Executor backingExecutor) {
+      @Nullable Executor backingExecutor,
+      StrandsInterop.@Nullable AttachmentFactory attachmentFactory) {
     this.timingMode = timingMode;
     this.eventListener = eventListener;
     this.unhandledExceptionHandler = unhandledExceptionHandler;
     this.backingExecutor = backingExecutor;
+    this.attachmentFactory = attachmentFactory;
   }
 
   /** Returns a new config overriding {@link Environment#timingMode()} with {@code timingMode}. */
@@ -69,7 +74,8 @@ public final class EnvironmentOverlayConfig {
         requireNonNull(timingMode, "timingMode"),
         eventListener,
         unhandledExceptionHandler,
-        backingExecutor);
+        backingExecutor,
+        attachmentFactory);
   }
 
   /**
@@ -80,7 +86,8 @@ public final class EnvironmentOverlayConfig {
         timingMode,
         requireNonNull(eventListener, "eventListener"),
         unhandledExceptionHandler,
-        backingExecutor);
+        backingExecutor,
+        attachmentFactory);
   }
 
   /**
@@ -90,7 +97,11 @@ public final class EnvironmentOverlayConfig {
   public EnvironmentOverlayConfig unhandledExceptionHandler(
       Environment.UnhandledExceptionHandler handler) {
     return new EnvironmentOverlayConfig(
-        timingMode, eventListener, requireNonNull(handler, "handler"), backingExecutor);
+        timingMode,
+        eventListener,
+        requireNonNull(handler, "handler"),
+        backingExecutor,
+        attachmentFactory);
   }
 
   /**
@@ -102,7 +113,8 @@ public final class EnvironmentOverlayConfig {
         timingMode,
         eventListener,
         unhandledExceptionHandler,
-        requireNonNull(backingExecutor, "backingExecutor"));
+        requireNonNull(backingExecutor, "backingExecutor"),
+        attachmentFactory);
   }
 
   /**
@@ -111,7 +123,11 @@ public final class EnvironmentOverlayConfig {
    */
   public EnvironmentOverlayConfig defaultBackingExecutor() {
     return new EnvironmentOverlayConfig(
-        timingMode, eventListener, unhandledExceptionHandler, DEFAULT_BACKING_EXECUTOR);
+        timingMode,
+        eventListener,
+        unhandledExceptionHandler,
+        DEFAULT_BACKING_EXECUTOR,
+        attachmentFactory);
   }
 
   /**
@@ -129,6 +145,11 @@ public final class EnvironmentOverlayConfig {
     return new OverlayEnvironment(base, this);
   }
 
+  static Environment withAttachmentFactory(
+      Environment base, StrandsInterop.AttachmentFactory factory) {
+    return new EnvironmentOverlayConfig(null, null, null, null, factory).overlay(base);
+  }
+
   private EnvironmentOverlayConfig mergeWith(EnvironmentOverlayConfig override) {
     return new EnvironmentOverlayConfig(
         override.timingMode != null ? override.timingMode : timingMode,
@@ -136,7 +157,8 @@ public final class EnvironmentOverlayConfig {
         override.unhandledExceptionHandler != null
             ? override.unhandledExceptionHandler
             : unhandledExceptionHandler,
-        override.backingExecutor != null ? override.backingExecutor : backingExecutor);
+        override.backingExecutor != null ? override.backingExecutor : backingExecutor,
+        override.attachmentFactory != null ? override.attachmentFactory : attachmentFactory);
   }
 
   @ThreadSafe
@@ -180,6 +202,16 @@ public final class EnvironmentOverlayConfig {
         return Optional.empty();
       }
       return Optional.of(config.backingExecutor);
+    }
+
+    @Override
+    protected Optional<StrandsInterop.ExecutionTreeHandle> findAmbientExecutionTree() {
+      return base.findAmbientExecutionTree();
+    }
+
+    @Override
+    StrandsInterop.@Nullable AttachmentFactory attachmentFactory() {
+      return config.attachmentFactory != null ? config.attachmentFactory : base.attachmentFactory();
     }
   }
 }

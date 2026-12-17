@@ -46,9 +46,9 @@ import org.jspecify.annotations.Nullable;
  * {@code synchronized} monitor so a virtual thread mounted on this scheduler's carrier can never
  * unmount behind an external contender and deadlock its own carrier thread. The spin-gate is held
  * strictly for short, non-blocking in-memory state transitions (amortized O(1) on steady-state
- * enqueue/dequeue, linear in queue depth for {@code queue.clear()} on close and rejection rollback,
- * and linear in active submitters during drain tracking); a drain waiter parks via {@link
- * LockSupport} outside the gate.
+ * enqueue/dequeue, O(1) queue release on close, linear in queue depth on rejection rollback, and
+ * linear in active submitters during drain tracking); a drain waiter parks via {@link LockSupport}
+ * outside the gate.
  */
 @ThreadSafe
 final class SequentialExecutor implements Executor {
@@ -93,8 +93,8 @@ final class SequentialExecutor implements Executor {
   @SuppressWarnings("ThreadSafe") // Non-unmounting VarHandle spin-gate.
   private volatile boolean gateLocked;
 
-  @SuppressWarnings("ThreadSafe") // Guarded by gateLocked spin-gate.
-  private final ArrayDeque<Runnable> queue = new ArrayDeque<>();
+  @SuppressWarnings("ThreadSafe") // Guarded by gateLocked spin-gate; lazily allocated and nulled on close.
+  private @Nullable ArrayDeque<Runnable> queue;
 
   @SuppressWarnings("ThreadSafe") // Guarded by gateLocked spin-gate.
   private final ArrayList<Thread> inFlightSubmitters = new ArrayList<>(2);
@@ -127,7 +127,9 @@ final class SequentialExecutor implements Executor {
   // than allocating a second queue).
   @SuppressWarnings("ThreadSafe") private @Nullable Runnable postContinuationHook;
 
-  @SuppressWarnings("ThreadSafe") // Guarded by gateLocked spin-gate; set once before publishing handle.
+  @ThreadSafe
+      .Suppress // Guarded by gateLocked spin-gate; set once before publishing handle, cleared on
+  // terminate.
   private @Nullable BooleanSupplier treeClosingCheck;
 
   /**
@@ -150,13 +152,14 @@ final class SequentialExecutor implements Executor {
    * thereafter transition monotonically {@code false -> true} on entering {@code Terminated} (never
    * {@code false -> true -> false}).
    *
-   * @throws IllegalStateException if a closing check was already registered
+   * @throws IllegalStateException if a closing check was already registered or this executor has
+   *     already been terminated
    */
   void setTreeClosingCheck(BooleanSupplier check) {
     requireNonNull(check, "check");
     acquireGate();
     try {
-      checkState(this.treeClosingCheck == null, "treeClosingCheck already set");
+      checkState(this.treeClosingCheck == null && !terminated, "treeClosingCheck already set");
       this.treeClosingCheck = check;
     } finally {
       releaseGate();
@@ -245,7 +248,8 @@ final class SequentialExecutor implements Executor {
         runInline = true;
       }
       terminated = true;
-      queue.clear();
+      treeClosingCheck = null;
+      queue = null;
     } finally {
       releaseGate();
     }
@@ -336,7 +340,8 @@ final class SequentialExecutor implements Executor {
     try {
       checkState(!terminated, "SequentialExecutor already terminated");
       terminated = true;
-      queue.clear();
+      treeClosingCheck = null;
+      queue = null;
       if (permitHeld) {
         // Target tree's permit is currently held (by self or by another active worker): hand off
         // attachmentClose to run in that worker's drain teardown under the permit after its
@@ -353,7 +358,8 @@ final class SequentialExecutor implements Executor {
     if (runInline) {
       Thread self = Thread.currentThread();
       // Wait for any other thread's in-flight delegate.execute(worker) call to finish so every
-      // submission happens-before rollback teardown completes ([ENV-SCHED-1]). [INTEROP-SPI-TOPLEVEL-1]
+      // submission happens-before rollback teardown completes ([ENV-SCHED-1]).
+      // [INTEROP-SPI-TOPLEVEL-1]
       // mandates synchronous teardown before throwing whenever no Permit Holder holds the target
       // tree's permit, and [ENV-HOOK-1] forbids Backing Executor.execute() from blocking or
       // reaching a Suspension Point (and a non-pinned foreign VT unmounts during park()).
@@ -366,7 +372,27 @@ final class SequentialExecutor implements Executor {
   boolean hasQueuedEntries() {
     acquireGate();
     try {
-      return !queue.isEmpty();
+      return queue != null && !queue.isEmpty();
+    } finally {
+      releaseGate();
+    }
+  }
+
+  // Visible for testing.
+  boolean hasRetainedTreeClosingCheck() {
+    acquireGate();
+    try {
+      return treeClosingCheck != null;
+    } finally {
+      releaseGate();
+    }
+  }
+
+  // Visible for testing.
+  boolean hasAllocatedQueue() {
+    acquireGate();
+    try {
+      return queue != null;
     } finally {
       releaseGate();
     }
@@ -384,7 +410,12 @@ final class SequentialExecutor implements Executor {
       if (isClosedLocked()) {
         return false;
       }
-      queue.addLast(entry);
+      ArrayDeque<Runnable> q = queue;
+      if (q == null) {
+        q = new ArrayDeque<>();
+        queue = q;
+      }
+      q.addLast(entry);
       if (!permitHeld && pendingSubmissionId == 0) {
         submissionId = beginSubmissionLocked(Thread.currentThread());
       }
@@ -408,33 +439,32 @@ final class SequentialExecutor implements Executor {
       delegate.execute(worker);
     } catch (Throwable t) {
       submitError = t;
-    } finally {
-      Thread waiterToUnpark;
-      acquireGate();
-      try {
-        removeLastSubmitterByIdentityLocked(self);
-        // Only roll back if this exact submission was never claimed by drainQueue(). If delegate
-        // ran worker.run() inline and a CallbackTurn threw after rescheduling (or a worker already
-        // claimed the submission), pendingSubmissionId will no longer match submissionId.
-        if (submitError != null && pendingSubmissionId == submissionId) {
-          // Scope boundary: if another submitter appended accepted work while delegate.execute()
-          // was rejecting on an active tree, reset pendingSubmissionId to 0 without synchronously
-          // retrying on the failing thread. Queued peers may remain stranded if no later submission
-          // arrives, which is acceptable because mid-tree Backing Executor rejection already
-          // violates [ENV-SCHED-1] caller liveness.
-          pendingSubmissionId = 0;
-          if (isClosedLocked()) {
-            queue.clear();
-          } else if (rollbackEntry != null) {
-            removeLastByIdentityLocked(rollbackEntry);
-          }
-        }
-        waiterToUnpark = takeDrainWaiterLocked();
-      } finally {
-        releaseGate();
-      }
-      unparkWaiter(waiterToUnpark);
     }
+    Thread waiterToUnpark;
+    acquireGate();
+    try {
+      removeLastSubmitterByIdentityLocked(self);
+      // Only roll back if this exact submission was never claimed by drainQueue(). If delegate
+      // ran worker.run() inline and a CallbackTurn threw after rescheduling (or a worker already
+      // claimed the submission), pendingSubmissionId will no longer match submissionId.
+      if (submitError != null && pendingSubmissionId == submissionId) {
+        // Scope boundary: if another submitter appended accepted work while delegate.execute()
+        // was rejecting on an active tree, reset pendingSubmissionId to 0 without synchronously
+        // retrying on the failing thread. Queued peers may remain stranded if no later submission
+        // arrives, which is acceptable because mid-tree Backing Executor rejection already
+        // violates [ENV-SCHED-1] caller liveness.
+        pendingSubmissionId = 0;
+        if (isClosedLocked()) {
+          queue = null;
+        } else if (rollbackEntry != null) {
+          removeLastByIdentityLocked(rollbackEntry);
+        }
+      }
+      waiterToUnpark = takeDrainWaiterLocked();
+    } finally {
+      releaseGate();
+    }
+    unparkWaiter(waiterToUnpark);
     return submitError;
   }
 
@@ -452,10 +482,10 @@ final class SequentialExecutor implements Executor {
       }
       pendingSubmissionId = 0;
       if (isClosedLocked()) {
-        queue.clear();
+        queue = null;
         return;
       }
-      entry = queue.pollFirst();
+      entry = queue != null ? queue.pollFirst() : null;
       if (entry == null) {
         return;
       }
@@ -471,9 +501,6 @@ final class SequentialExecutor implements Executor {
       boolean runTurn = true;
       while (true) {
         if (runTurn) {
-          // Scrub carrier interrupt bit before each task/turn so interrupts never leak across
-          // turns.
-          var _ = Thread.interrupted();
           try {
             entry.run();
           } catch (Throwable t) {
@@ -495,7 +522,7 @@ final class SequentialExecutor implements Executor {
         try {
           boolean closed = isClosedLocked();
           if (runTurn && !closed && postContinuationHook == null) {
-            Runnable next = queue.pollFirst();
+            Runnable next = queue != null ? queue.pollFirst() : null;
             if (next != null) {
               entry = next;
               continue;
@@ -516,8 +543,8 @@ final class SequentialExecutor implements Executor {
             permitHeld = false;
             waiterToUnpark = takeDrainWaiterLocked();
             if (closed) {
-              queue.clear();
-            } else if (!queue.isEmpty()) {
+              queue = null;
+            } else if (queue != null && !queue.isEmpty()) {
               // Keep scheduling active across the handoff to delegate.execute(worker).
               rescheduleSubmissionId = beginSubmissionLocked(carrier);
             }
@@ -635,6 +662,9 @@ final class SequentialExecutor implements Executor {
   // [CORE-EXEC-5] explicitly does not guarantee deterministic or strict FIFO continuation ordering.
   @SuppressWarnings("ReferenceEquality")
   private void removeLastByIdentityLocked(Runnable target) {
+    if (queue == null) {
+      return;
+    }
     for (Iterator<Runnable> it = queue.descendingIterator(); it.hasNext(); ) {
       if (it.next() == target) {
         it.remove();
