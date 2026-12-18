@@ -21,6 +21,8 @@ import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.junit.Assert.assertThrows;
 
+import com.google.common.util.concurrent.Uninterruptibles;
+import java.nio.channels.spi.AbstractInterruptibleChannel;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -50,6 +52,10 @@ public class ScopeThreadFlockTest {
 
   private final List<ExecutorService> trackedPools = new ArrayList<>();
   private ScopeThreadFlock flock;
+
+  private static void register(ScopeThreadFlock targetFlock, Thread thread) {
+    assertThat(targetFlock.tryRegister(thread)).isTrue();
+  }
 
   private ExecutorService newPool(int threads) {
     ExecutorService pool =
@@ -122,7 +128,7 @@ public class ScopeThreadFlockTest {
             });
     try {
       assertThat(running.await(5, SECONDS)).isTrue();
-      flock.register(started);
+      register(flock, started);
       assertThat(flock.threadCount()).isEqualTo(1);
 
       flock.unregister(started);
@@ -163,7 +169,7 @@ public class ScopeThreadFlockTest {
                   }
                 });
         threads.add(thread);
-        flock.register(thread);
+        register(flock, thread);
       }
 
       assertThat(readyLatch.await(5, SECONDS)).isTrue();
@@ -200,12 +206,17 @@ public class ScopeThreadFlockTest {
     // Sweep interruptAll() for the whole run so that it overlaps registration and unregistration.
     // The registered threads are never started, so interrupting them does not affect the test.
     AtomicBoolean stopSweeping = new AtomicBoolean(false);
+    AtomicInteger sweepsDuringRun = new AtomicInteger(0);
+    CountDownLatch sweeperReady = new CountDownLatch(1);
     Thread sweeper =
         startDaemon(
             errorRef,
             () -> {
+              sweeperReady.countDown();
+              assertThat(startLatch.await(5, SECONDS)).isTrue();
               while (!stopSweeping.get()) {
                 stressFlock.interruptAll();
+                sweepsDuringRun.incrementAndGet();
                 Thread.onSpinWait();
               }
             });
@@ -217,7 +228,7 @@ public class ScopeThreadFlockTest {
               assertThat(startLatch.await(5, SECONDS)).isTrue();
               for (int i = 0; i < opsPerThread; i++) {
                 Thread thread = Thread.ofVirtual().unstarted(() -> {});
-                stressFlock.register(thread);
+                register(stressFlock, thread);
                 totalRegistered.incrementAndGet();
                 stressFlock.unregister(thread);
               }
@@ -234,14 +245,17 @@ public class ScopeThreadFlockTest {
 
     try {
       assertThat(readyLatch.await(5, SECONDS)).isTrue();
+      assertThat(sweeperReady.await(5, SECONDS)).isTrue();
       startLatch.countDown();
       assertThat(doneLatch.await(30, SECONDS)).isTrue();
     } finally {
+      startLatch.countDown();
       stopSweeping.set(true);
       joinQuietly(sweeper);
     }
     assertTerminated(sweeper);
     rethrowIfPresent(errorRef);
+    assertThat(sweepsDuringRun.get()).isGreaterThan(0);
     assertThat(totalRegistered.get()).isEqualTo(numThreads * opsPerThread);
     assertThat(stressFlock.threadCount()).isEqualTo(0);
     stressFlock.close();
@@ -266,9 +280,6 @@ public class ScopeThreadFlockTest {
     // Both fresh and already-registered threads return false (not duplicate ISE) after shutdown.
     assertThat(flock.tryRegister(fresh)).isFalse();
     assertThat(flock.tryRegister(registered)).isFalse();
-    IllegalStateException shutdownEx =
-        assertThrows(IllegalStateException.class, () -> flock.register(fresh));
-    assertThat(shutdownEx).hasMessageThat().contains("shutdown");
     assertThat(flock.threadCount()).isEqualTo(1);
 
     flock.unregister(registered);
@@ -277,9 +288,6 @@ public class ScopeThreadFlockTest {
     flock.close(); // Idempotent.
     assertThat(flock.isShutdown()).isTrue();
     assertThat(flock.isClosed()).isTrue();
-    IllegalStateException closedEx =
-        assertThrows(IllegalStateException.class, () -> flock.register(fresh));
-    assertThat(closedEx).hasMessageThat().contains("shutdown");
     assertThat(flock.tryRegister(fresh)).isFalse();
   }
 
@@ -300,7 +308,7 @@ public class ScopeThreadFlockTest {
               }
             });
     try {
-      flock.register(t);
+      register(flock, t);
       flock.shutdown();
       flock.interruptAll();
       t.start();
@@ -332,8 +340,8 @@ public class ScopeThreadFlockTest {
             () -> {
               ScopeThreadFlock localFlock = new ScopeThreadFlock(Thread.currentThread());
               flockRef.set(localFlock);
-              localFlock.register(child1);
-              localFlock.register(child2);
+              register(localFlock, child1);
+              register(localFlock, child2);
               // Pre-grant a permit so the first park() inside close() returns immediately without
               // blocking; reaching WAITING below proves close() loops and re-parks on non-interrupt
               // wakeups.
@@ -348,7 +356,7 @@ public class ScopeThreadFlockTest {
     try {
       awaitReady(readyLatch, workerError);
       ScopeThreadFlock localFlock = requireNonNull(flockRef.get());
-      awaitParkedInClose(ownerThread, localFlock, workerError);
+      awaitParkedOnFlock(ownerThread, localFlock, workerError);
 
       // While parked in close(): shutdown is set, closed is false, and new registrations fail.
       assertThat(localFlock.isShutdown()).isTrue();
@@ -358,14 +366,14 @@ public class ScopeThreadFlockTest {
 
       // Interrupt parked owner and wait until it wakes, clears its interrupt flag, and re-parks.
       ownerThread.interrupt();
-      awaitParkedInClose(ownerThread, localFlock, workerError);
+      awaitParkedOnFlock(ownerThread, localFlock, workerError);
       assertThat(localFlock.isClosed()).isFalse();
 
       // Decrementing 2 -> 1 must keep close() parked until threadCount hits 0; use a synchronous
       // interrupt barrier to prove ownerThread re-parks after the decrement.
       localFlock.unregister(child1);
       ownerThread.interrupt();
-      awaitParkedInClose(ownerThread, localFlock, workerError);
+      awaitParkedOnFlock(ownerThread, localFlock, workerError);
       assertThat(localFlock.isClosed()).isFalse();
       assertThat(localFlock.threadCount()).isEqualTo(1);
 
@@ -415,7 +423,7 @@ public class ScopeThreadFlockTest {
     try {
       awaitReady(ready, workerError);
       ScopeThreadFlock localFlock = requireNonNull(flockRef.get());
-      awaitParkedInClose(ownerThread, localFlock, workerError);
+      awaitParkedOnFlock(ownerThread, localFlock, workerError);
       assertThat(localFlock.isShutdown()).isTrue();
       assertThat(localFlock.isClosed()).isFalse();
 
@@ -446,78 +454,6 @@ public class ScopeThreadFlockTest {
     } finally {
       var _ = Thread.interrupted();
     }
-  }
-
-  @Test
-  public void interruptAll_concurrentWithRegister_interruptsEveryRegisteredThread()
-      throws Exception {
-    int numThreads = 50;
-    CountDownLatch goLatch = new CountDownLatch(1);
-    CountDownLatch readyLatch = new CountDownLatch(numThreads);
-    CountDownLatch interruptedLatch = new CountDownLatch(numThreads);
-    AtomicBoolean registrarDone = new AtomicBoolean(false);
-    AtomicReference<@Nullable Throwable> registrarError = new AtomicReference<>();
-    List<Thread> threads = new ArrayList<>();
-
-    for (int i = 0; i < numThreads; i++) {
-      Thread thread =
-          Thread.ofVirtual()
-              .start(() -> {
-                readyLatch.countDown();
-                try {
-                  Thread.sleep(Duration.ofSeconds(60));
-                } catch (InterruptedException e) {
-                  interruptedLatch.countDown();
-                }
-              });
-      threads.add(thread);
-    }
-
-    Thread registrar =
-        Thread.ofVirtual()
-            .start(() ->
-                runCapturing(
-                    registrarError,
-                    () -> {
-                      try {
-                        assertThat(goLatch.await(5, SECONDS)).isTrue();
-                        for (Thread t : threads) {
-                          flock.register(t);
-                        }
-                      } finally {
-                        registrarDone.set(true);
-                      }
-                    }));
-
-    try {
-      assertThat(readyLatch.await(5, SECONDS)).isTrue();
-      goLatch.countDown();
-      long startNanos = System.nanoTime();
-      long timeoutNanos = SECONDS.toNanos(5);
-      while (!registrarDone.get() && (System.nanoTime() - startNanos) < timeoutNanos) {
-        flock.interruptAll();
-        Thread.onSpinWait();
-      }
-      assertThat(registrarDone.get()).isTrue();
-      joinQuietly(registrar);
-      rethrowIfPresent(registrarError);
-      // Final interruptAll() covers any threads registered after the last concurrent sweep.
-      flock.interruptAll();
-      assertThat(interruptedLatch.await(5, SECONDS)).isTrue();
-    } finally {
-      goLatch.countDown();
-      joinQuietly(registrar);
-      for (Thread t : threads) {
-        flock.unregister(t);
-        t.interrupt();
-        joinQuietly(t);
-      }
-    }
-    assertTerminated(registrar);
-    for (Thread t : threads) {
-      assertTerminated(t);
-    }
-    rethrowIfPresent(registrarError);
   }
 
   @Test
@@ -565,7 +501,6 @@ public class ScopeThreadFlockTest {
     Thread unregistered = Thread.ofVirtual().unstarted(() -> {});
 
     assertNullParam("thread", () -> flock.tryRegister(null));
-    assertNullParam("thread", () -> flock.register(null));
     assertNullParam("thread", () -> flock.unregister(null));
     assertThat(flock.threadCount()).isEqualTo(0);
 
@@ -632,7 +567,7 @@ public class ScopeThreadFlockTest {
             return "gate-probe";
           }
         };
-    flock.register(probe);
+    register(flock, probe);
     try {
       flock.interruptAll();
       assertThat(usableDuringInterrupt.get()).isTrue();
@@ -665,18 +600,17 @@ public class ScopeThreadFlockTest {
       Thread owner =
           Thread.ofPlatform()
               .daemon(true)
-              .unstarted(
-                  () ->
-                      runCapturing(
-                          ownerError,
-                          () -> {
-                            ScopeThreadFlock ownedFlock = requireNonNull(flockRef.get());
-                            if (explicitShutdown) {
-                              ownedFlock.shutdown();
-                              assertThat(ownedFlock.isShutdown()).isTrue();
-                            }
-                            ownedFlock.close();
-                          }));
+              .unstarted(() ->
+                  runCapturing(
+                      ownerError,
+                      () -> {
+                        ScopeThreadFlock ownedFlock = requireNonNull(flockRef.get());
+                        if (explicitShutdown) {
+                          ownedFlock.shutdown();
+                          assertThat(ownedFlock.isShutdown()).isTrue();
+                        }
+                        ownedFlock.close();
+                      }));
       ScopeThreadFlock raceFlock = new ScopeThreadFlock(owner);
       flockRef.set(raceFlock);
       try {
@@ -766,22 +700,38 @@ public class ScopeThreadFlockTest {
   public void unregister_onlyUnparksOwnerWhenShutdownFlockBecomesEmpty() throws Exception {
     // An open flock going 1 -> 0 must NOT grant an unpark permit to owner.
     assertThat(
-            ownerStaysParkedAfter(
-                localFlock -> {
-                  Thread child = Thread.ofVirtual().unstarted(() -> {});
-                  localFlock.register(child);
-                  localFlock.unregister(child);
-                }))
+            ownerStaysParkedAfter(localFlock -> {
+              Thread child = Thread.ofVirtual().unstarted(() -> {});
+              register(localFlock, child);
+              localFlock.unregister(child);
+            }))
+        .isTrue();
+
+    // Self-unregistering with count == 0 or INTERRUPT_SEALED must NOT grant a stray unpark permit
+    // to the unregistered target thread (kills count < 0 -> count <= 0 / removed != null mutants).
+    assertThat(
+            ownerStaysParkedAfter(localFlock -> {
+              Thread self = Thread.currentThread();
+              register(localFlock, self);
+              localFlock.unregister(self);
+            }))
+        .isTrue();
+    assertThat(
+            ownerStaysParkedAfter(localFlock -> {
+              Thread self = Thread.currentThread();
+              register(localFlock, self);
+              localFlock.sealCurrentThreadInterrupts();
+              localFlock.unregister(self);
+            }))
         .isTrue();
 
     // Unregistering a thread that was never registered must not grant one either, even when the
     // flock is shut down and empty.
     assertThat(
-            ownerStaysParkedAfter(
-                localFlock -> {
-                  localFlock.shutdown();
-                  localFlock.unregister(Thread.ofVirtual().unstarted(() -> {}));
-                }))
+            ownerStaysParkedAfter(localFlock -> {
+              localFlock.shutdown();
+              localFlock.unregister(Thread.ofVirtual().unstarted(() -> {}));
+            }))
         .isTrue();
 
     // Shutdown 2 -> 1 must NOT grant an unpark permit; only shutdown 1 -> 0 unparks owner. Bounded
@@ -801,8 +751,8 @@ public class ScopeThreadFlockTest {
               () -> {
                 ScopeThreadFlock localFlock = new ScopeThreadFlock(Thread.currentThread());
                 flockRef.set(localFlock);
-                localFlock.register(child1);
-                localFlock.register(child2);
+                register(localFlock, child1);
+                register(localFlock, child2);
                 localFlock.shutdown();
                 localFlock.unregister(child1);
                 ready.countDown();
@@ -812,11 +762,10 @@ public class ScopeThreadFlockTest {
               });
       try {
         awaitReady(ready, workerError);
-        awaitCondition(
-            () ->
-                ownerThread.getState() == Thread.State.WAITING
-                    || phaseDone.get()
-                    || !ownerThread.isAlive());
+        awaitCondition(() ->
+            ownerThread.getState() == Thread.State.WAITING
+                || phaseDone.get()
+                || !ownerThread.isAlive());
         if (ownerThread.getState() == Thread.State.WAITING && !phaseDone.get()) {
           shutdownPhaseParked = true;
           ScopeThreadFlock localFlock = requireNonNull(flockRef.get());
@@ -845,32 +794,7 @@ public class ScopeThreadFlockTest {
   @Test
   public void interruptAll_isolatesSchedulerRejectionAndStillInterruptsRemainingThreads()
       throws Exception {
-    ExecutorService pool = newPool(2);
-    AtomicBoolean rejectNext = new AtomicBoolean(false);
-    AtomicInteger submittedRuns = new AtomicInteger();
-    AtomicInteger rejectCount = new AtomicInteger();
-    CountDownLatch bothUnmounted = new CountDownLatch(2);
-    AtomicReference<@Nullable Runnable> rejectedContinuation = new AtomicReference<>();
-    Executor scheduler =
-        r -> {
-          if (rejectNext.compareAndSet(true, false)) {
-            rejectCount.incrementAndGet();
-            rejectedContinuation.set(r);
-            throw new RejectedExecutionException("scheduler-down");
-          }
-          int runIndex = submittedRuns.incrementAndGet();
-          pool.execute(() -> {
-            try {
-              r.run();
-            } finally {
-              if (runIndex <= 2) {
-                bothUnmounted.countDown();
-              }
-            }
-          });
-        };
-    ThreadFactory vtFactory = VirtualThreadSupport.taskThreadFactory(scheduler);
-
+    RejectingVtScheduler scheduler = new RejectingVtScheduler(newPool(2));
     CountDownLatch bothStarted = new CountDownLatch(2);
     CountDownLatch oneWokeInterrupted = new CountDownLatch(1);
     AtomicInteger wokeInterruptedCount = new AtomicInteger();
@@ -894,42 +818,37 @@ public class ScopeThreadFlockTest {
                   }
                 });
 
-    Thread vt1 = vtFactory.newThread(parkedWorker);
-    Thread vt2 = vtFactory.newThread(parkedWorker);
-    assertThat(flock.tryRegister(vt1)).isTrue();
-    assertThat(flock.tryRegister(vt2)).isTrue();
+    Thread vt1 = scheduler.newThread(parkedWorker);
+    Thread vt2 = scheduler.newThread(parkedWorker);
+    register(flock, vt1);
+    register(flock, vt2);
     try {
       vt1.start();
       vt2.start();
       awaitReady(bothStarted, workerError);
-      // Wait for both initial continuations to finish unmounting (past VirtualThread.afterYield())
-      // so interruptAll() always triggers scheduler.execute() on the caller thread rather than
+      // Wait for both virtual threads to reach WAITING with zero active carrier runs so
+      // interruptAll() always triggers scheduler.execute() on the caller thread rather than
       // racing with an in-progress unmount.
-      awaitReady(bothUnmounted, workerError);
-      assertThat(vt1.getState()).isEqualTo(Thread.State.WAITING);
-      assertThat(vt2.getState()).isEqualTo(Thread.State.WAITING);
+      scheduler.awaitIdleParked(vt1, workerError);
+      scheduler.awaitIdleParked(vt2, workerError);
 
       // Reject the very first interrupt-triggered resubmission regardless of IdentityHashMap
       // iteration order: interruptAll() must isolate it and still interrupt the second thread.
-      rejectNext.set(true);
+      scheduler.rejectOnce();
       flock.interruptAll();
-      assertThat(rejectCount.get()).isEqualTo(1);
+      assertThat(scheduler.rejectCount()).isEqualTo(1);
       awaitReady(oneWokeInterrupted, workerError);
       assertThat(wokeInterruptedCount.get()).isEqualTo(1);
 
       // Resume the captured continuation so the rejected thread completes and unregisters cleanly.
-      Runnable continuation = rejectedContinuation.getAndSet(null);
-      assertThat(continuation).isNotNull();
-      pool.execute(continuation);
+      assertThat(scheduler.resumeRejected()).isTrue();
       flock.close();
       joinQuietly(vt1);
       joinQuietly(vt2);
     } finally {
-      rejectNext.set(false);
-      Runnable continuation = rejectedContinuation.getAndSet(null);
-      if (continuation != null) {
-        pool.execute(continuation);
-      }
+      scheduler.disableRejectionAndResumeIfPending();
+      flock.unregister(vt1);
+      flock.unregister(vt2);
       vt1.interrupt();
       vt2.interrupt();
       joinQuietly(vt1);
@@ -944,87 +863,1051 @@ public class ScopeThreadFlockTest {
 
   @Test
   public void unregister_isolatesOwnerUnparkSchedulerRejection() throws Exception {
-    ExecutorService ownerPool = newPool(1);
-    AtomicBoolean rejectOwner = new AtomicBoolean(false);
-    AtomicInteger ownerRuns = new AtomicInteger();
-    AtomicInteger ownerRejectCount = new AtomicInteger();
-    CountDownLatch ownerUnmounted = new CountDownLatch(1);
-    AtomicReference<@Nullable Runnable> rejectedOwnerContinuation = new AtomicReference<>();
-    Executor ownerScheduler =
-        r -> {
-          if (rejectOwner.get()) {
-            ownerRejectCount.incrementAndGet();
-            rejectedOwnerContinuation.set(r);
-            throw new RejectedExecutionException("owner-scheduler-down");
-          }
-          int runIndex = ownerRuns.incrementAndGet();
-          ownerPool.execute(() -> {
-            try {
-              r.run();
-            } finally {
-              if (runIndex == 1) {
-                ownerUnmounted.countDown();
+    AtomicReference<@Nullable ScopeThreadFlock> flockRef = new AtomicReference<>();
+    AtomicBoolean flockUsableDuringOwnerUnpark = new AtomicBoolean(false);
+    RejectingVtScheduler ownerScheduler =
+        new RejectingVtScheduler(
+            newPool(1),
+            () -> {
+              ScopeThreadFlock f = flockRef.get();
+              if (f != null) {
+                flockUsableDuringOwnerUnpark.set(isUsableFromAnotherThread(f));
               }
-            }
-          });
-        };
-    ThreadFactory ownerVtFactory = VirtualThreadSupport.taskThreadFactory(ownerScheduler);
+            });
 
     Thread child = Thread.ofVirtual().unstarted(() -> {});
-    AtomicReference<@Nullable ScopeThreadFlock> flockRef = new AtomicReference<>();
     CountDownLatch flockCreated = new CountDownLatch(1);
     AtomicReference<@Nullable Throwable> workerError = new AtomicReference<>();
 
     Thread ownerVt =
-        ownerVtFactory.newThread(
-            () ->
-                runCapturing(
-                    workerError,
-                    () -> {
-                      ScopeThreadFlock localFlock = new ScopeThreadFlock(Thread.currentThread());
-                      assertThat(localFlock.tryRegister(child)).isTrue();
-                      flockRef.set(localFlock);
-                      flockCreated.countDown();
-                      localFlock.close();
-                    }));
+        ownerScheduler.newThread(() ->
+            runCapturing(
+                workerError,
+                () -> {
+                  ScopeThreadFlock localFlock = new ScopeThreadFlock(Thread.currentThread());
+                  register(localFlock, child);
+                  flockRef.set(localFlock);
+                  flockCreated.countDown();
+                  localFlock.close();
+                }));
     try {
       ownerVt.start();
       awaitReady(flockCreated, workerError);
       ScopeThreadFlock localFlock = requireNonNull(flockRef.get());
-      // Wait for ownerVt's initial continuation to finish unmounting (past
-      // VirtualThread.afterYield()) so unregister()'s LockSupport.unpark(owner) always invokes
-      // ownerScheduler.execute() on the unregistering thread.
-      awaitReady(ownerUnmounted, workerError);
-      awaitParkedInClose(ownerVt, localFlock, workerError);
+      awaitParkedOnFlock(ownerVt, localFlock, workerError);
+      ownerScheduler.awaitIdleParked(ownerVt, workerError);
 
-      // Unregistering the last thread wakes ownerVt; scheduler rejection must be isolated so
-      // unregister() returns normally rather than clobbering a caller's primary failure.
-      rejectOwner.set(true);
+      // Unregistering the last thread wakes ownerVt outside the spin-gate; scheduler rejection
+      // must be isolated so unregister() returns normally rather than clobbering a caller failure.
+      ownerScheduler.rejectAlways();
       localFlock.unregister(child);
-      assertThat(ownerRejectCount.get()).isEqualTo(1);
+      assertThat(ownerScheduler.rejectCount()).isEqualTo(1);
+      assertThat(flockUsableDuringOwnerUnpark.get()).isTrue();
       assertThat(localFlock.threadCount()).isEqualTo(0);
 
-      rejectOwner.set(false);
-      Runnable continuation = rejectedOwnerContinuation.getAndSet(null);
-      assertThat(continuation).isNotNull();
-      ownerPool.execute(continuation);
+      ownerScheduler.disableRejection();
+      assertThat(ownerScheduler.resumeRejected()).isTrue();
       joinQuietly(ownerVt);
       assertTerminated(ownerVt);
       rethrowIfPresent(workerError);
       assertThat(localFlock.isClosed()).isTrue();
     } finally {
-      rejectOwner.set(false);
+      ownerScheduler.disableRejection();
       ScopeThreadFlock localFlock = flockRef.get();
       if (localFlock != null) {
         localFlock.unregister(child);
       }
-      Runnable continuation = rejectedOwnerContinuation.getAndSet(null);
-      if (continuation != null && ownerVt.isAlive()) {
-        ownerPool.execute(continuation);
-      } else if (ownerVt.isAlive()) {
+      if (!ownerScheduler.resumeRejected() && ownerVt.isAlive()) {
         LockSupport.unpark(ownerVt);
       }
       joinQuietly(ownerVt);
+    }
+  }
+
+  @Test
+  public void unregister_whenTargetUnparkThrowsOnSealedVt_isolatesAndStillUnparksOwner()
+      throws Exception {
+    // Kills mutating unparkThreadIsolated(thread) -> LockSupport.unpark(thread) in
+    // ScopeThreadFlock.unregister() (and moving it inside the spin-gate): when the last thread is
+    // unregistered cross-thread while sealed and draining (-1) in a shut-down flock, target unpark
+    // rejection must be isolated so unregister() returns normally and still unparks owner.close().
+    AtomicReference<@Nullable ScopeThreadFlock> flockRef = new AtomicReference<>();
+    AtomicBoolean flockUsableDuringTargetUnpark = new AtomicBoolean(false);
+    RejectingVtScheduler targetScheduler =
+        new RejectingVtScheduler(
+            newPool(1),
+            () -> {
+              ScopeThreadFlock f = flockRef.get();
+              if (f != null) {
+                flockUsableDuringTargetUnpark.set(isUsableFromAnotherThread(f));
+              }
+            });
+
+    CountDownLatch flockCreated = new CountDownLatch(1);
+    CountDownLatch startOwnerClose = new CountDownLatch(1);
+    CountDownLatch targetReady = new CountDownLatch(1);
+    CountDownLatch blockerEntered = new CountDownLatch(1);
+    CountDownLatch releaseBlocker = new CountDownLatch(1);
+    CountDownLatch targetSealReturned = new CountDownLatch(1);
+    AtomicReference<@Nullable Throwable> workerError = new AtomicReference<>();
+    AtomicReference<@Nullable Throwable> callerError = new AtomicReference<>();
+
+    class TargetBlockerChannel extends AbstractInterruptibleChannel {
+      @Override
+      protected void implCloseChannel() {
+        blockerEntered.countDown();
+        var _ = Uninterruptibles.awaitUninterruptibly(releaseBlocker, Duration.ofSeconds(5));
+        throw new RuntimeException("abort-vt-interrupt-before-unpark");
+      }
+
+      void runBlocked() {
+        begin();
+        try {
+          targetReady.countDown();
+          assertThat(Uninterruptibles.awaitUninterruptibly(blockerEntered, Duration.ofSeconds(5)))
+              .isTrue();
+          requireNonNull(flockRef.get()).sealCurrentThreadInterrupts();
+          targetSealReturned.countDown();
+        } finally {
+          try {
+            end(false);
+          } catch (Exception ignored) {
+            // AsynchronousCloseException / ClosedByInterruptException expected.
+          }
+          var _ = Thread.interrupted();
+        }
+      }
+    }
+
+    Thread targetVt =
+        targetScheduler.newThread(
+            () -> runCapturing(workerError, () -> new TargetBlockerChannel().runBlocked()));
+    Thread ownerThread =
+        startDaemon(
+            workerError,
+            () -> {
+              ScopeThreadFlock localFlock = new ScopeThreadFlock(Thread.currentThread());
+              register(localFlock, targetVt);
+              flockRef.set(localFlock);
+              flockCreated.countDown();
+              assertThat(startOwnerClose.await(5, SECONDS)).isTrue();
+              localFlock.close();
+            });
+    Thread caller = null;
+    try {
+      awaitReady(flockCreated, workerError);
+      ScopeThreadFlock localFlock = requireNonNull(flockRef.get());
+      targetVt.start();
+      awaitReady(targetReady, workerError);
+
+      caller = startDaemon(callerError, () -> localFlock.interruptIfUnsealed(targetVt));
+      awaitReady(blockerEntered, callerError);
+      awaitParkedOnFlock(targetVt, localFlock, workerError);
+      targetScheduler.awaitIdleParked(targetVt, workerError);
+
+      startOwnerClose.countDown();
+      awaitParkedOnFlock(ownerThread, localFlock, workerError);
+      assertThat(localFlock.isShutdown()).isTrue();
+      assertThat(localFlock.isClosed()).isFalse();
+
+      // Both unparkTarget and unparkOwner are true: target unpark rejection must be isolated
+      // outside the spin-gate so unregister() returns normally and still unparks ownerThread.
+      targetScheduler.rejectOnce();
+      localFlock.unregister(targetVt);
+      assertThat(targetScheduler.rejectCount()).isEqualTo(1);
+      assertThat(flockUsableDuringTargetUnpark.get()).isTrue();
+      assertThat(localFlock.threadCount()).isEqualTo(0);
+
+      joinQuietly(ownerThread);
+      assertTerminated(ownerThread);
+      assertThat(localFlock.isClosed()).isTrue();
+
+      releaseBlocker.countDown();
+      joinQuietly(caller);
+      assertTerminated(caller);
+      rethrowIfPresent(callerError);
+
+      assertThat(targetScheduler.resumeRejected()).isTrue();
+      awaitReady(targetSealReturned, workerError);
+      joinQuietly(targetVt);
+      assertTerminated(targetVt);
+      rethrowIfPresent(workerError);
+    } finally {
+      targetScheduler.disableRejectionAndResumeIfPending();
+      blockerEntered.countDown();
+      releaseBlocker.countDown();
+      startOwnerClose.countDown();
+      ScopeThreadFlock localFlock = flockRef.get();
+      if (localFlock != null) {
+        localFlock.unregister(targetVt);
+      }
+      if (caller != null) {
+        joinQuietly(caller);
+      }
+      LockSupport.unpark(ownerThread);
+      joinQuietly(ownerThread);
+      joinQuietly(targetVt);
+    }
+  }
+
+  @Test
+  public void interruptAll_whenReleaseUnparkThrowsOnSealedVt_isolatesAndInterruptsRemainingThreads()
+      throws Exception {
+    // Kills mutating unparkThreadIsolated(thread) -> LockSupport.unpark(thread) in
+    // ScopeThreadFlock.releaseInFlightInterrupt() (and moving it inside the spin-gate): throwing
+    // from BlockerChannel.implCloseChannel() aborts VirtualThread.interrupt() before its own
+    // unpark(), leaving releaseInFlightInterrupt() as the sole unpark caller on the sealed VT.
+    // Separate per-VT schedulers ensure the second VT can never steal rejectOnce() from firstVt.
+    AtomicBoolean blockerThrew = new AtomicBoolean(false);
+    AtomicBoolean rejectionObservedAfterBlockerThrow = new AtomicBoolean(false);
+    AtomicBoolean flockUsableDuringReleaseUnpark = new AtomicBoolean(false);
+    Runnable onReject =
+        () -> {
+          rejectionObservedAfterBlockerThrow.set(blockerThrew.get());
+          flockUsableDuringReleaseUnpark.set(isUsableFromAnotherThread(flock));
+        };
+    RejectingVtScheduler scheduler1 = new RejectingVtScheduler(newPool(1), onReject);
+    RejectingVtScheduler scheduler2 = new RejectingVtScheduler(newPool(1), onReject);
+    AtomicBoolean claimedFirst = new AtomicBoolean(false);
+    AtomicReference<@Nullable Thread> firstVtRef = new AtomicReference<>();
+    CountDownLatch firstEnteredBlocker = new CountDownLatch(1);
+    CountDownLatch releaseBlocker = new CountDownLatch(1);
+    CountDownLatch firstSealReturned = new CountDownLatch(1);
+    CountDownLatch secondInterrupted = new CountDownLatch(1);
+    CountDownLatch bothReady = new CountDownLatch(2);
+    AtomicReference<@Nullable Throwable> workerError = new AtomicReference<>();
+    AtomicReference<@Nullable Throwable> callerError = new AtomicReference<>();
+
+    class BlockerChannel extends AbstractInterruptibleChannel {
+      private final Thread owner;
+
+      BlockerChannel(Thread owner) {
+        this.owner = owner;
+      }
+
+      @Override
+      protected void implCloseChannel() {
+        if (claimedFirst.compareAndSet(false, true)) {
+          firstVtRef.set(owner);
+          firstEnteredBlocker.countDown();
+          var _ = Uninterruptibles.awaitUninterruptibly(releaseBlocker, Duration.ofSeconds(5));
+          blockerThrew.set(true);
+          throw new RuntimeException("abort-vt-interrupt-before-unpark");
+        } else {
+          secondInterrupted.countDown();
+        }
+      }
+
+      void runBlocked() {
+        begin();
+        try {
+          bothReady.countDown();
+          assertThat(
+                  Uninterruptibles.awaitUninterruptibly(firstEnteredBlocker, Duration.ofSeconds(5)))
+              .isTrue();
+          if (firstVtRef.get() == owner) {
+            flock.sealCurrentThreadInterrupts();
+            firstSealReturned.countDown();
+          } else {
+            assertThat(
+                    Uninterruptibles.awaitUninterruptibly(secondInterrupted, Duration.ofSeconds(5)))
+                .isTrue();
+          }
+        } finally {
+          try {
+            end(false);
+          } catch (Exception ignored) {
+            // AsynchronousCloseException / ClosedByInterruptException expected.
+          }
+          var _ = Thread.interrupted();
+          flock.unregister(owner);
+        }
+      }
+    }
+    Runnable channelWorker =
+        () ->
+            runCapturing(
+                workerError, () -> new BlockerChannel(Thread.currentThread()).runBlocked());
+
+    Thread vt1 = scheduler1.newThread(channelWorker);
+    Thread vt2 = scheduler2.newThread(channelWorker);
+    Thread caller = null;
+    try {
+      register(flock, vt1);
+      register(flock, vt2);
+      vt1.start();
+      vt2.start();
+      awaitReady(bothReady, workerError);
+
+      caller = startDaemon(callerError, () -> flock.interruptAll());
+      awaitReady(firstEnteredBlocker, callerError);
+      Thread firstVt = requireNonNull(firstVtRef.get());
+      RejectingVtScheduler firstScheduler = (firstVt == vt1) ? scheduler1 : scheduler2;
+      awaitParkedOnFlock(firstVt, flock, workerError);
+      firstScheduler.awaitIdleParked(firstVt, workerError);
+      assertThat(firstSealReturned.getCount()).isEqualTo(1);
+      assertThat(secondInterrupted.getCount()).isEqualTo(1);
+
+      // Reject the drain-completion unpark of firstVt on its dedicated scheduler: interruptAll()
+      // must isolate the rejection outside the spin-gate and proceed to interrupt the second VT.
+      firstScheduler.rejectOnce();
+      releaseBlocker.countDown();
+      awaitReady(secondInterrupted, callerError);
+      joinQuietly(caller);
+      assertTerminated(caller);
+      rethrowIfPresent(callerError);
+      assertThat(firstScheduler.rejectCount()).isEqualTo(1);
+      assertThat(rejectionObservedAfterBlockerThrow.get()).isTrue();
+      assertThat(flockUsableDuringReleaseUnpark.get()).isTrue();
+
+      assertThat(firstScheduler.resumeRejected()).isTrue();
+      awaitReady(firstSealReturned, workerError);
+      joinQuietly(vt1);
+      joinQuietly(vt2);
+      assertTerminated(vt1);
+      assertTerminated(vt2);
+      rethrowIfPresent(workerError);
+    } finally {
+      scheduler1.disableRejectionAndResumeIfPending();
+      scheduler2.disableRejectionAndResumeIfPending();
+      firstEnteredBlocker.countDown();
+      releaseBlocker.countDown();
+      secondInterrupted.countDown();
+      flock.unregister(vt1);
+      flock.unregister(vt2);
+      if (caller != null) {
+        joinQuietly(caller);
+      }
+      joinQuietly(vt1);
+      joinQuietly(vt2);
+    }
+  }
+
+  @Test
+  public void sealCurrentThreadInterrupts_blocksAllInterruptPaths_whileStillJoinedByClose()
+      throws Exception {
+    CountDownLatch sealedLatch = new CountDownLatch(1);
+    CountDownLatch releaseWorker = new CountDownLatch(1);
+    AtomicBoolean workerInterrupted = new AtomicBoolean(false);
+    AtomicBoolean fastPathPreInterruptPreserved = new AtomicBoolean(false);
+    AtomicReference<@Nullable ScopeThreadFlock> flockRef = new AtomicReference<>();
+    AtomicReference<@Nullable Throwable> workerError = new AtomicReference<>();
+    AtomicReference<@Nullable Throwable> ownerError = new AtomicReference<>();
+    CountDownLatch ownerReady = new CountDownLatch(1);
+    CountDownLatch startClose = new CountDownLatch(1);
+
+    Thread ownerThread =
+        startDaemon(
+            ownerError,
+            () -> {
+              ScopeThreadFlock localFlock = new ScopeThreadFlock(Thread.currentThread());
+              flockRef.set(localFlock);
+              ownerReady.countDown();
+              assertThat(startClose.await(5, SECONDS)).isTrue();
+              localFlock.close();
+            });
+
+    Thread worker = null;
+    try {
+      awaitReady(ownerReady, ownerError);
+      ScopeThreadFlock localFlock = requireNonNull(flockRef.get());
+      worker =
+          Thread.ofVirtual()
+              .unstarted(() -> {
+                try {
+                  // Pre-interrupted fast path (0 in-flight) must seal and preserve interrupt bit.
+                  Thread.currentThread().interrupt();
+                  localFlock.sealCurrentThreadInterrupts();
+                  fastPathPreInterruptPreserved.set(Thread.interrupted());
+                  // Idempotent repeat call on an already-sealed thread must return immediately.
+                  localFlock.sealCurrentThreadInterrupts();
+                  sealedLatch.countDown();
+                  try {
+                    assertThat(releaseWorker.await(5, SECONDS)).isTrue();
+                    if (Thread.interrupted()) {
+                      workerInterrupted.set(true);
+                    }
+                  } catch (InterruptedException e) {
+                    workerInterrupted.set(true);
+                  }
+                } catch (Throwable t) {
+                  workerError.compareAndSet(null, t);
+                } finally {
+                  localFlock.unregister(Thread.currentThread());
+                }
+              });
+      register(localFlock, worker);
+      worker.start();
+
+      awaitReady(sealedLatch, workerError);
+      assertThat(fastPathPreInterruptPreserved.get()).isTrue();
+      assertThat(localFlock.threadCount()).isEqualTo(1);
+
+      // Duplicate tryRegister on an already-sealed thread must throw without unsealing it.
+      Thread registeredWorker = worker;
+      IllegalStateException dup =
+          assertThrows(IllegalStateException.class, () -> localFlock.tryRegister(registeredWorker));
+      assertThat(dup).hasMessageThat().contains("already registered");
+
+      // Both single-thread and flock-wide interruption must skip the sealed thread.
+      localFlock.interruptIfUnsealed(worker);
+      localFlock.interruptAll();
+      // Calling sealCurrentThreadInterrupts from an unregistered thread must be a safe no-op.
+      localFlock.sealCurrentThreadInterrupts();
+
+      // Sealing must NOT unregister the thread: flock.close() must still park until unregister().
+      startClose.countDown();
+      awaitParkedOnFlock(ownerThread, localFlock, ownerError);
+      assertThat(localFlock.threadCount()).isEqualTo(1);
+
+      releaseWorker.countDown();
+      joinQuietly(worker);
+      joinQuietly(ownerThread);
+      assertTerminated(worker);
+      assertTerminated(ownerThread);
+      rethrowIfPresent(workerError);
+      rethrowIfPresent(ownerError);
+      assertThat(workerInterrupted.get()).isFalse();
+      assertThat(localFlock.isClosed()).isTrue();
+    } finally {
+      releaseWorker.countDown();
+      startClose.countDown();
+      if (worker != null) {
+        ScopeThreadFlock localFlock = flockRef.get();
+        if (localFlock != null) {
+          localFlock.unregister(worker);
+        }
+        joinQuietly(worker);
+      }
+      joinQuietly(ownerThread);
+    }
+  }
+
+  @Test
+  public void sealCurrentThreadInterrupts_drainsConcurrentInFlightInterrupts_andPreservesInterrupt()
+      throws Exception {
+    CountDownLatch firstEnteredInterrupt = new CountDownLatch(1);
+    CountDownLatch secondEnteredInterrupt = new CountDownLatch(1);
+    CountDownLatch releaseFirstInterrupt = new CountDownLatch(1);
+    CountDownLatch releaseSecondInterrupt = new CountDownLatch(1);
+    CountDownLatch sealReturned = new CountDownLatch(1);
+    CountDownLatch releaseTarget = new CountDownLatch(1);
+    AtomicInteger crossThreadInterruptCalls = new AtomicInteger(0);
+    AtomicInteger selfRestoreInterruptCalls = new AtomicInteger(0);
+    AtomicBoolean interruptPreservedAfterSeal = new AtomicBoolean(false);
+    AtomicReference<@Nullable Throwable> targetError = new AtomicReference<>();
+    AtomicReference<@Nullable Throwable> callerError = new AtomicReference<>();
+
+    Thread target =
+        new Thread("seal-drain-target") {
+          @Override
+          public void interrupt() {
+            if (Thread.currentThread() == this) {
+              selfRestoreInterruptCalls.incrementAndGet();
+              super.interrupt();
+              return;
+            }
+            int call = crossThreadInterruptCalls.incrementAndGet();
+            if (call == 1) {
+              firstEnteredInterrupt.countDown();
+              try {
+                var _ = releaseFirstInterrupt.await(5, SECONDS);
+              } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+              }
+              super.interrupt();
+            } else if (call == 2) {
+              secondEnteredInterrupt.countDown();
+              try {
+                var _ = releaseSecondInterrupt.await(5, SECONDS);
+              } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+              }
+              // Second interrupt throws without setting the flag so selfRestoreInterruptCalls and
+              // interruptPreservedAfterSeal prove finally restored the interrupt from call 1.
+              throw new RuntimeException("second-interrupt-boom");
+            }
+          }
+
+          @Override
+          public void run() {
+            runCapturing(
+                targetError,
+                () -> {
+                  awaitReady(secondEnteredInterrupt, callerError);
+                  flock.sealCurrentThreadInterrupts();
+                  interruptPreservedAfterSeal.set(Thread.interrupted());
+                  sealReturned.countDown();
+                  assertThat(releaseTarget.await(5, SECONDS)).isTrue();
+                });
+          }
+        };
+    target.setDaemon(true);
+
+    Thread firstCaller = null;
+    Thread secondCaller = null;
+    try {
+      register(flock, target);
+      target.start();
+
+      // Deterministic entry order: caller 1 enters (0 -> 1) via interruptAll(), then caller 2
+      // enters (1 -> 2) via interruptIfUnsealed() so throwing-interrupt isolation is directly
+      // exercised on interruptIfUnsealed() as well.
+      firstCaller = startDaemon(callerError, () -> flock.interruptAll());
+      awaitReady(firstEnteredInterrupt, callerError);
+      secondCaller = startDaemon(callerError, () -> flock.interruptIfUnsealed(target));
+      awaitReady(secondEnteredInterrupt, callerError);
+
+      // Target must park in sealCurrentThreadInterrupts() while both interrupts remain in flight.
+      awaitParkedOnFlock(target, flock, targetError);
+      assertThat(sealReturned.getCount()).isEqualTo(1);
+
+      // While target is sealed & draining (negative count -2), new interrupt attempts must be
+      // rejected without entering target.interrupt() or corrupting the negative count.
+      flock.interruptIfUnsealed(target);
+      flock.interruptAll();
+      assertThat(crossThreadInterruptCalls.get()).isEqualTo(2);
+
+      // Releasing only the first interrupt (-2 -> -1) interrupts target; wait for target to clear
+      // the interrupt and genuinely re-park on flock (never rely on stale pre-wakeup WAITING).
+      releaseFirstInterrupt.countDown();
+      joinQuietly(firstCaller);
+      assertTerminated(firstCaller);
+      rethrowIfPresent(callerError);
+      awaitParkedOnFlock(target, flock, targetError);
+      assertThat(sealReturned.getCount()).isEqualTo(1);
+
+      // While draining at -1, further interrupts must still be rejected.
+      flock.interruptIfUnsealed(target);
+      flock.interruptAll();
+      assertThat(crossThreadInterruptCalls.get()).isEqualTo(2);
+
+      // Releasing the second interrupt (-1 -> INTERRUPT_SEALED) drains the slot and unparks target
+      // while keeping target registered in the flock for close().
+      releaseSecondInterrupt.countDown();
+      awaitReady(sealReturned, targetError);
+      assertThat(flock.threadCount()).isEqualTo(1);
+      assertThat(interruptPreservedAfterSeal.get()).isTrue();
+      assertThat(selfRestoreInterruptCalls.get()).isEqualTo(1);
+
+      // Subsequent post-seal interrupt attempts must be skipped.
+      flock.interruptAll();
+      flock.interruptIfUnsealed(target);
+      assertThat(crossThreadInterruptCalls.get()).isEqualTo(2);
+
+      releaseTarget.countDown();
+      joinQuietly(target);
+      joinQuietly(secondCaller);
+      assertTerminated(target);
+      assertTerminated(secondCaller);
+      rethrowIfPresent(targetError);
+      rethrowIfPresent(callerError);
+    } finally {
+      secondEnteredInterrupt.countDown();
+      releaseFirstInterrupt.countDown();
+      releaseSecondInterrupt.countDown();
+      releaseTarget.countDown();
+      flock.unregister(target);
+      if (firstCaller != null) {
+        joinQuietly(firstCaller);
+      }
+      if (secondCaller != null) {
+        joinQuietly(secondCaller);
+      }
+      joinQuietly(target);
+    }
+  }
+
+  @Test
+  public void overlappingUnsealedInterrupts_decrementBackToZeroAndRemainInterruptible()
+      throws Exception {
+    CountDownLatch firstEntered = new CountDownLatch(1);
+    CountDownLatch secondEntered = new CountDownLatch(1);
+    CountDownLatch releaseFirst = new CountDownLatch(1);
+    CountDownLatch releaseSecond = new CountDownLatch(1);
+    CountDownLatch startSeal = new CountDownLatch(1);
+    CountDownLatch sealReturned = new CountDownLatch(1);
+    AtomicInteger calls = new AtomicInteger(0);
+    AtomicReference<@Nullable Throwable> targetError = new AtomicReference<>();
+    AtomicReference<@Nullable Throwable> callerError = new AtomicReference<>();
+
+    Thread target =
+        new Thread("unsealed-multi-decrement") {
+          @Override
+          public void interrupt() {
+            if (Thread.currentThread() == this) {
+              super.interrupt();
+              return;
+            }
+            int call = calls.incrementAndGet();
+            if (call == 1) {
+              firstEntered.countDown();
+              try {
+                var _ = releaseFirst.await(5, SECONDS);
+              } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+              }
+            } else if (call == 2) {
+              secondEntered.countDown();
+              try {
+                var _ = releaseSecond.await(5, SECONDS);
+              } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+              }
+            }
+            super.interrupt();
+          }
+
+          @Override
+          public void run() {
+            runCapturing(
+                targetError,
+                () -> {
+                  // Uninterruptible wait until main thread finishes the 2 -> 1 -> 0 + 3rd
+                  // interrupt phase, then seal immediately (proving count returned cleanly to 0).
+                  assertThat(
+                          Uninterruptibles.awaitUninterruptibly(startSeal, Duration.ofSeconds(5)))
+                      .isTrue();
+                  flock.sealCurrentThreadInterrupts();
+                  sealReturned.countDown();
+                });
+          }
+        };
+    target.setDaemon(true);
+
+    Thread c1 = null;
+    Thread c2 = null;
+    try {
+      register(flock, target);
+      target.start();
+      // Enter two overlapping unsealed interrupts: 0 -> 1 -> 2.
+      c1 = startDaemon(callerError, () -> flock.interruptIfUnsealed(target));
+      awaitReady(firstEntered, callerError);
+      c2 = startDaemon(callerError, () -> flock.interruptIfUnsealed(target));
+      awaitReady(secondEntered, callerError);
+
+      // Drain 2 -> 1 while c2 stays in-flight, then drain 1 -> 0.
+      releaseFirst.countDown();
+      joinQuietly(c1);
+      assertTerminated(c1);
+
+      releaseSecond.countDown();
+      joinQuietly(c2);
+      assertTerminated(c2);
+      rethrowIfPresent(callerError);
+      assertThat(calls.get()).isEqualTo(2);
+
+      // Target must still be unsealed (0) after both finish, even after flock.shutdown().
+      flock.shutdown();
+      flock.interruptIfUnsealed(target);
+      assertThat(calls.get()).isEqualTo(3);
+
+      // Sealing now must see count == 0 and return immediately without parking, and block further
+      // interrupts (kills count > 0 -> count > 1 leak mutants).
+      startSeal.countDown();
+      awaitReady(sealReturned, targetError);
+      flock.interruptIfUnsealed(target);
+      assertThat(calls.get()).isEqualTo(3);
+      joinQuietly(target);
+      assertTerminated(target);
+      rethrowIfPresent(targetError);
+
+      // Also prove 2 -> 1 decrements to 1 (not 0) so sealing while the 2nd interrupt is still in
+      // flight parks until the 2nd interrupt finishes.
+      CountDownLatch probeSealDone = new CountDownLatch(1);
+      AtomicReference<@Nullable Throwable> sealErr = new AtomicReference<>();
+      AtomicReference<@Nullable Throwable> probeCallerErr = new AtomicReference<>();
+      ScopeThreadFlock sealFlock = new ScopeThreadFlock(Thread.currentThread());
+      CountDownLatch s1 = new CountDownLatch(1);
+      CountDownLatch s2 = new CountDownLatch(1);
+      CountDownLatch rel1 = new CountDownLatch(1);
+      CountDownLatch rel2 = new CountDownLatch(1);
+      Thread probeTarget =
+          new Thread("probe-2-to-1-seal") {
+            private final AtomicInteger n = new AtomicInteger();
+
+            @Override
+            public void interrupt() {
+              int k = n.incrementAndGet();
+              if (k == 1) {
+                s1.countDown();
+                try {
+                  var _ = rel1.await(5, SECONDS);
+                } catch (InterruptedException e) {
+                  Thread.currentThread().interrupt();
+                }
+              } else if (k == 2) {
+                s2.countDown();
+                try {
+                  var _ = rel2.await(5, SECONDS);
+                } catch (InterruptedException e) {
+                  Thread.currentThread().interrupt();
+                }
+              }
+              super.interrupt();
+            }
+
+            @Override
+            public void run() {
+              runCapturing(
+                  sealErr,
+                  () -> {
+                    sealFlock.sealCurrentThreadInterrupts();
+                    probeSealDone.countDown();
+                  });
+            }
+          };
+      probeTarget.setDaemon(true);
+      Thread p1 = null;
+      Thread p2 = null;
+      try {
+        register(sealFlock, probeTarget);
+        p1 = startDaemon(probeCallerErr, () -> sealFlock.interruptIfUnsealed(probeTarget));
+        awaitReady(s1, probeCallerErr);
+        p2 = startDaemon(probeCallerErr, () -> sealFlock.interruptIfUnsealed(probeTarget));
+        awaitReady(s2, probeCallerErr);
+
+        rel1.countDown();
+        joinQuietly(p1);
+        assertTerminated(p1);
+        // Now count is 1 (decremented from 2 -> 1). Starting probeTarget must park on seal.
+        probeTarget.start();
+        awaitParkedOnFlock(probeTarget, sealFlock, sealErr);
+        assertThat(probeSealDone.getCount()).isEqualTo(1);
+
+        rel2.countDown();
+        awaitReady(probeSealDone, sealErr);
+        joinQuietly(p2);
+        joinQuietly(probeTarget);
+        assertTerminated(p2);
+        assertTerminated(probeTarget);
+      } finally {
+        rel1.countDown();
+        rel2.countDown();
+        sealFlock.unregister(probeTarget);
+        if (p1 != null) {
+          joinQuietly(p1);
+        }
+        if (p2 != null) {
+          joinQuietly(p2);
+        }
+        joinQuietly(probeTarget);
+        if (sealFlock.threadCount() == 0) {
+          sealFlock.close();
+        }
+      }
+      rethrowIfPresent(probeCallerErr);
+      rethrowIfPresent(sealErr);
+    } finally {
+      releaseFirst.countDown();
+      releaseSecond.countDown();
+      startSeal.countDown();
+      flock.unregister(target);
+      if (c1 != null) {
+        joinQuietly(c1);
+      }
+      if (c2 != null) {
+        joinQuietly(c2);
+      }
+      joinQuietly(target);
+    }
+  }
+
+  @Test
+  public void unregister_whileSealedAndDraining_unparksTargetAndLateReleaseIsNoOp()
+      throws Exception {
+    CountDownLatch enteredInterrupt = new CountDownLatch(1);
+    CountDownLatch releaseInterrupt = new CountDownLatch(1);
+    CountDownLatch sealReturned = new CountDownLatch(1);
+    CountDownLatch startSecondSeal = new CountDownLatch(1);
+    CountDownLatch secondSealReturned = new CountDownLatch(1);
+    AtomicBoolean preservedPreInterrupt = new AtomicBoolean(false);
+    AtomicReference<@Nullable Throwable> targetError = new AtomicReference<>();
+    AtomicReference<@Nullable Throwable> callerError = new AtomicReference<>();
+
+    Thread target =
+        new Thread("unregister-while-sealed") {
+          @Override
+          public void interrupt() {
+            if (Thread.currentThread() == this) {
+              super.interrupt();
+              return;
+            }
+            enteredInterrupt.countDown();
+            try {
+              var _ = releaseInterrupt.await(5, SECONDS);
+            } catch (InterruptedException e) {
+              Thread.currentThread().interrupt();
+            }
+          }
+
+          @Override
+          public void run() {
+            runCapturing(
+                targetError,
+                () -> {
+                  awaitReady(enteredInterrupt, callerError);
+                  // Pre-interrupt before entering drain so the drain loop must clear, park cleanly,
+                  // and restore the pre-existing interrupt in finally.
+                  Thread.currentThread().interrupt();
+                  flock.sealCurrentThreadInterrupts();
+                  preservedPreInterrupt.set(Thread.interrupted());
+                  sealReturned.countDown();
+                  assertThat(startSecondSeal.await(5, SECONDS)).isTrue();
+                  // After re-register (count == 0) + stale release, seal must return immediately.
+                  flock.sealCurrentThreadInterrupts();
+                  secondSealReturned.countDown();
+                });
+          }
+        };
+    target.setDaemon(true);
+
+    Thread caller = null;
+    try {
+      register(flock, target);
+      target.start();
+      caller = startDaemon(callerError, () -> flock.interruptIfUnsealed(target));
+      awaitReady(enteredInterrupt, callerError);
+
+      awaitParkedOnFlock(target, flock, targetError);
+      assertThat(sealReturned.getCount()).isEqualTo(1);
+
+      // Unregistering while state == -1 must unpark target immediately even while caller stays
+      // blocked inside target.interrupt().
+      flock.unregister(target);
+      awaitReady(sealReturned, targetError);
+      assertThat(preservedPreInterrupt.get()).isTrue();
+      assertThat(flock.threadCount()).isEqualTo(0);
+
+      // Re-registering with count == 0 before the stale in-flight interrupt releases must NOT
+      // corrupt 0 into +1 (kills missing count == 0 guard in decrementInFlightLocked).
+      register(flock, target);
+      releaseInterrupt.countDown();
+      joinQuietly(caller);
+      assertTerminated(caller);
+      rethrowIfPresent(callerError);
+      startSecondSeal.countDown();
+      awaitReady(secondSealReturned, targetError);
+      flock.unregister(target);
+      joinQuietly(target);
+      assertTerminated(target);
+      rethrowIfPresent(targetError);
+      assertThat(flock.threadCount()).isEqualTo(0);
+    } finally {
+      enteredInterrupt.countDown();
+      releaseInterrupt.countDown();
+      startSecondSeal.countDown();
+      flock.unregister(target);
+      if (caller != null) {
+        joinQuietly(caller);
+      }
+      LockSupport.unpark(target);
+      joinQuietly(target);
+    }
+  }
+
+  @Test
+  public void interruptAll_whenInterruptThrows_releasesInFlightSlotUnparksSealedAndInterruptsOther()
+      throws Exception {
+    CountDownLatch enteredFirst = new CountDownLatch(1);
+    CountDownLatch releaseThrow = new CountDownLatch(1);
+    CountDownLatch sealReturned = new CountDownLatch(1);
+    CountDownLatch secondInterrupted = new CountDownLatch(1);
+    AtomicBoolean throwFirst = new AtomicBoolean(true);
+    AtomicReference<@Nullable Thread> throwingRef = new AtomicReference<>();
+    AtomicReference<@Nullable Throwable> targetError = new AtomicReference<>();
+    AtomicReference<@Nullable Throwable> callerError = new AtomicReference<>();
+
+    // Both threads share throwFirst CAS so whichever thread IdentityHashMap visits first blocks,
+    // seals, and throws, guaranteeing the second thread is always visited strictly after the throw.
+    class OrderIndependentThread extends Thread {
+      OrderIndependentThread(String name) {
+        super(name);
+        setDaemon(true);
+      }
+
+      @Override
+      public void interrupt() {
+        if (Thread.currentThread() == this) {
+          super.interrupt();
+          return;
+        }
+        if (throwFirst.compareAndSet(true, false)) {
+          throwingRef.set(this);
+          enteredFirst.countDown();
+          try {
+            var _ = releaseThrow.await(5, SECONDS);
+          } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+          }
+          throw new RuntimeException("hostile-interrupt");
+        }
+        super.interrupt();
+        secondInterrupted.countDown();
+      }
+
+      @Override
+      public void run() {
+        runCapturing(
+            targetError,
+            () -> {
+              // Use uninterruptible wait so the non-throwing sibling cannot fail with
+              // InterruptedException here if interruptAll() advances to it before OS wakeup.
+              assertThat(Uninterruptibles.awaitUninterruptibly(enteredFirst, Duration.ofSeconds(5)))
+                  .isTrue();
+              if (throwingRef.get() == this) {
+                flock.sealCurrentThreadInterrupts();
+                // Drain completed without any interrupt arriving; wasInterrupted must remain false.
+                assertThat(Thread.currentThread().isInterrupted()).isFalse();
+                sealReturned.countDown();
+              } else {
+                try {
+                  var _ = secondInterrupted.await(5, SECONDS);
+                } catch (InterruptedException expected) {
+                  // Expected: interruptAll() interrupted this sibling after the first thread threw.
+                }
+              }
+            });
+      }
+    }
+
+    Thread t1 = new OrderIndependentThread("hostile-a");
+    Thread t2 = new OrderIndependentThread("hostile-b");
+    Thread caller = null;
+    try {
+      register(flock, t1);
+      register(flock, t2);
+      t1.start();
+      t2.start();
+
+      caller = startDaemon(callerError, () -> flock.interruptAll());
+      awaitReady(enteredFirst, callerError);
+      Thread throwingTarget = requireNonNull(throwingRef.get());
+      awaitParkedOnFlock(throwingTarget, flock, targetError);
+      assertThat(sealReturned.getCount()).isEqualTo(1);
+      assertThat(secondInterrupted.getCount()).isEqualTo(1);
+
+      releaseThrow.countDown();
+      awaitReady(sealReturned, targetError);
+      awaitReady(secondInterrupted, callerError);
+      joinQuietly(caller);
+      joinQuietly(t1);
+      joinQuietly(t2);
+      assertTerminated(caller);
+      assertTerminated(t1);
+      assertTerminated(t2);
+      rethrowIfPresent(targetError);
+      rethrowIfPresent(callerError);
+    } finally {
+      enteredFirst.countDown();
+      secondInterrupted.countDown();
+      releaseThrow.countDown();
+      flock.unregister(t1);
+      flock.unregister(t2);
+      if (caller != null) {
+        joinQuietly(caller);
+      }
+      joinQuietly(t1);
+      joinQuietly(t2);
+    }
+  }
+
+  @Test
+  public void interruptIfUnsealedAndMixedInterruptAll_respectRegistrationAndSealState()
+      throws Exception {
+    assertNullParam("thread", () -> flock.interruptIfUnsealed(null));
+    AtomicReference<@Nullable Throwable> workerError = new AtomicReference<>();
+
+    // Unregistered thread is untouched by interruptIfUnsealed.
+    CountDownLatch unregisteredReady = new CountDownLatch(1);
+    CountDownLatch releaseUnregistered = new CountDownLatch(1);
+    AtomicBoolean unregisteredInterrupted = new AtomicBoolean(false);
+    Thread unregistered =
+        Thread.ofVirtual()
+            .start(() ->
+                runCapturing(
+                    workerError,
+                    () -> {
+                      unregisteredReady.countDown();
+                      try {
+                        assertThat(releaseUnregistered.await(5, SECONDS)).isTrue();
+                        unregisteredInterrupted.set(Thread.interrupted());
+                      } catch (InterruptedException e) {
+                        unregisteredInterrupted.set(true);
+                      }
+                    }));
+
+    // Mixed flock: one sealed thread and one unsealed sibling.
+    CountDownLatch sealedReady = new CountDownLatch(1);
+    CountDownLatch releaseSealed = new CountDownLatch(1);
+    AtomicBoolean sealedInterrupted = new AtomicBoolean(false);
+    Thread sealedThread =
+        Thread.ofVirtual()
+            .unstarted(() ->
+                runCapturing(
+                    workerError,
+                    () -> {
+                      flock.sealCurrentThreadInterrupts();
+                      sealedReady.countDown();
+                      try {
+                        assertThat(releaseSealed.await(5, SECONDS)).isTrue();
+                        sealedInterrupted.set(Thread.interrupted());
+                      } catch (InterruptedException e) {
+                        sealedInterrupted.set(true);
+                      }
+                    }));
+
+    CountDownLatch unsealedReady = new CountDownLatch(1);
+    CountDownLatch unsealedInterrupted = new CountDownLatch(1);
+    Thread unsealedThread =
+        Thread.ofVirtual()
+            .unstarted(() ->
+                runCapturing(
+                    workerError,
+                    () -> {
+                      unsealedReady.countDown();
+                      try {
+                        Thread.sleep(Duration.ofSeconds(60));
+                      } catch (InterruptedException e) {
+                        unsealedInterrupted.countDown();
+                      }
+                    }));
+
+    try {
+      awaitReady(unregisteredReady, workerError);
+      flock.interruptIfUnsealed(unregistered);
+
+      register(flock, sealedThread);
+      register(flock, unsealedThread);
+      sealedThread.start();
+      unsealedThread.start();
+      awaitReady(sealedReady, workerError);
+      awaitReady(unsealedReady, workerError);
+
+      flock.interruptIfUnsealed(sealedThread);
+      flock.interruptAll();
+      assertThat(unsealedInterrupted.await(5, SECONDS)).isTrue();
+
+      releaseUnregistered.countDown();
+      releaseSealed.countDown();
+      joinQuietly(unregistered);
+      joinQuietly(sealedThread);
+      joinQuietly(unsealedThread);
+      assertTerminated(unregistered);
+      assertTerminated(sealedThread);
+      assertTerminated(unsealedThread);
+      rethrowIfPresent(workerError);
+      assertThat(unregisteredInterrupted.get()).isFalse();
+      assertThat(sealedInterrupted.get()).isFalse();
+    } finally {
+      releaseUnregistered.countDown();
+      releaseSealed.countDown();
+      flock.unregister(sealedThread);
+      flock.unregister(unsealedThread);
+      unsealedThread.interrupt();
+      joinQuietly(unregistered);
+      joinQuietly(sealedThread);
+      joinQuietly(unsealedThread);
     }
   }
 
@@ -1095,22 +1978,117 @@ public class ScopeThreadFlockTest {
   }
 
   /**
-   * Waits until {@code owner} is parked inside {@code flock.close()} with no interrupt pending,
-   * i.e. it has consumed any interrupt sent to it and is genuinely blocked rather than looping.
+   * Waits until {@code thread} is parked on {@code flock} (inside {@code close()} or {@code
+   * sealCurrentThreadInterrupts()}) with no interrupt pending, i.e. it has consumed any interrupt
+   * sent to it and is genuinely blocked rather than looping.
    */
-  private static void awaitParkedInClose(
-      Thread owner, ScopeThreadFlock flock, AtomicReference<@Nullable Throwable> workerError) {
+  private static void awaitParkedOnFlock(
+      Thread thread, ScopeThreadFlock flock, AtomicReference<@Nullable Throwable> workerError) {
     // Check !isInterrupted() before WAITING so a stale pre-wakeup WAITING state right after
-    // owner.interrupt() cannot pair with a later cleared interrupt while owner is still RUNNABLE.
-    awaitCondition(
-        () ->
-            (!owner.isInterrupted()
-                    && owner.getState() == Thread.State.WAITING
-                    && LockSupport.getBlocker(owner) == flock)
-                || !owner.isAlive());
+    // thread.interrupt() cannot pair with a later cleared interrupt while thread is still RUNNABLE.
+    // Record observation inside the polling loop to avoid post-loop spurious-wakeup TOCTOU flakes.
+    AtomicBoolean observedParked = new AtomicBoolean(false);
+    awaitCondition(() -> {
+      if (!thread.isInterrupted()
+          && thread.getState() == Thread.State.WAITING
+          && LockSupport.getBlocker(thread) == flock) {
+        observedParked.set(true);
+        return true;
+      }
+      return !thread.isAlive();
+    });
     rethrowIfPresent(workerError);
-    assertThat(owner.getState()).isEqualTo(Thread.State.WAITING);
-    assertThat(LockSupport.getBlocker(owner)).isSameInstanceAs(flock);
+    assertThat(observedParked.get()).isTrue();
+  }
+
+  private static final class RejectingVtScheduler {
+    private final ExecutorService pool;
+    private final @Nullable Runnable onReject;
+    private final AtomicBoolean rejectOnce = new AtomicBoolean(false);
+    private final AtomicBoolean rejectAlways = new AtomicBoolean(false);
+    private final AtomicInteger activeCarrierRuns = new AtomicInteger(0);
+    private final AtomicInteger rejectCount = new AtomicInteger(0);
+    private final AtomicReference<@Nullable Runnable> rejectedContinuation =
+        new AtomicReference<>();
+    private final ThreadFactory factory;
+
+    RejectingVtScheduler(ExecutorService pool) {
+      this(pool, null);
+    }
+
+    RejectingVtScheduler(ExecutorService pool, @Nullable Runnable onReject) {
+      this.pool = pool;
+      this.onReject = onReject;
+      Executor scheduler =
+          r -> {
+            if (rejectAlways.get() || rejectOnce.compareAndSet(true, false)) {
+              rejectCount.incrementAndGet();
+              rejectedContinuation.set(r);
+              if (this.onReject != null) {
+                this.onReject.run();
+              }
+              throw new RejectedExecutionException("scheduler-down");
+            }
+            activeCarrierRuns.incrementAndGet();
+            pool.execute(() -> {
+              try {
+                r.run();
+              } finally {
+                activeCarrierRuns.decrementAndGet();
+              }
+            });
+          };
+      this.factory = VirtualThreadSupport.taskThreadFactory(scheduler);
+    }
+
+    Thread newThread(Runnable task) {
+      return factory.newThread(task);
+    }
+
+    void rejectOnce() {
+      rejectOnce.set(true);
+    }
+
+    void rejectAlways() {
+      rejectAlways.set(true);
+    }
+
+    void disableRejection() {
+      rejectOnce.set(false);
+      rejectAlways.set(false);
+    }
+
+    int rejectCount() {
+      return rejectCount.get();
+    }
+
+    boolean resumeRejected() {
+      Runnable continuation = rejectedContinuation.getAndSet(null);
+      if (continuation == null) {
+        return false;
+      }
+      activeCarrierRuns.incrementAndGet();
+      pool.execute(() -> {
+        try {
+          continuation.run();
+        } finally {
+          activeCarrierRuns.decrementAndGet();
+        }
+      });
+      return true;
+    }
+
+    void disableRejectionAndResumeIfPending() {
+      disableRejection();
+      var _ = resumeRejected();
+    }
+
+    void awaitIdleParked(Thread vt, AtomicReference<@Nullable Throwable> workerError) {
+      awaitCondition(() ->
+          (vt.getState() == Thread.State.WAITING && activeCarrierRuns.get() == 0) || !vt.isAlive());
+      rethrowIfPresent(workerError);
+      assertThat(vt.getState()).isEqualTo(Thread.State.WAITING);
+    }
   }
 
   /**
@@ -1150,19 +2128,21 @@ public class ScopeThreadFlockTest {
           startDaemon(
               workerError,
               () -> {
-                flockActions.accept(new ScopeThreadFlock(Thread.currentThread()));
-                ready.countDown();
+                try {
+                  flockActions.accept(new ScopeThreadFlock(Thread.currentThread()));
+                } finally {
+                  ready.countDown();
+                }
                 LockSupport.park();
                 wokeEarly.set(true);
               });
       boolean parked;
       try {
         awaitReady(ready, workerError);
-        awaitCondition(
-            () ->
-                ownerThread.getState() == Thread.State.WAITING
-                    || wokeEarly.get()
-                    || !ownerThread.isAlive());
+        awaitCondition(() ->
+            ownerThread.getState() == Thread.State.WAITING
+                || wokeEarly.get()
+                || !ownerThread.isAlive());
         parked = ownerThread.getState() == Thread.State.WAITING && !wokeEarly.get();
       } finally {
         LockSupport.unpark(ownerThread);

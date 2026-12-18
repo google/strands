@@ -24,23 +24,23 @@ import com.google.common.flogger.GoogleLogger;
 import com.google.errorprone.annotations.ThreadSafe;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
-import java.util.Collections;
 import java.util.IdentityHashMap;
-import java.util.Set;
 import java.util.concurrent.locks.LockSupport;
-import org.jspecify.annotations.Nullable;
 
 /**
  * A lightweight grouping of virtual threads for a {@link Scope}.
  *
- * <p>Tracks registered threads in an identity set guarded by a non-unmounting {@link VarHandle} CAS
- * spin-gate (the same pattern as {@link SequentialExecutor}), and parks the owner via {@link
- * LockSupport} while {@link #close()} waits for them to unregister.
+ * <p>Tracks registered threads and their per-thread interrupt-sealing state in an identity map
+ * guarded by a non-unmounting {@link VarHandle} CAS spin-gate (the same pattern as {@link
+ * SequentialExecutor}), and parks the owner via {@link LockSupport} while {@link #close()} waits
+ * for them to unregister.
  */
 @ThreadSafe
 final class ScopeThreadFlock implements AutoCloseable {
 
   private static final GoogleLogger logger = GoogleLogger.forEnclosingClass();
+
+  private static final Object INTERRUPT_SEALED = new Object();
 
   private static final VarHandle GATE_LOCKED_HANDLE;
 
@@ -55,27 +55,32 @@ final class ScopeThreadFlock implements AutoCloseable {
 
   private final Thread owner;
 
-  // Why a spin-gate around an identity set rather than a ConcurrentHashMap key set:
+  // Why a spin-gate around an identity map rather than a ConcurrentHashMap:
   //
   // 1. ConcurrentHashMap guards each hash bin with a monitor. A virtual thread that contends on one
   //    (for example a task registering a child while a framework thread, which runs outside the
   //    tree's sequential carrier, unregisters itself) unmounts, which would make registration a
   //    hidden suspension point for strands. Nothing blocks or unmounts while holding this gate.
-  // 2. The shutdown check, the set update and the emptiness check happen in one critical section.
+  // 2. The shutdown check, the map update and the emptiness check happen in one critical section.
   //    A registration therefore either lands before shutdown() or is rejected with nothing to roll
-  //    back, and an OutOfMemoryError while inserting leaves the set unchanged (the only allocation
+  //    back, and an OutOfMemoryError while inserting leaves the map unchanged (the only allocation
   //    is the backing table growing, which happens before anything is stored).
-  // 3. The set compares threads by identity, so a Thread subclass's hashCode() or equals() never
+  // 3. The map compares threads by identity, so a Thread subclass's hashCode() or equals() never
   //    runs, in particular not under the gate.
   //
-  // The gate is only ever held for in-memory operations on the set (constant time, apart from the
+  // The gate is only ever held for in-memory operations on the map (constant time, apart from the
   // snapshot taken by interruptAll()); anything that can run other code (Thread.interrupt(),
   // LockSupport.unpark(), building an exception message) happens after it is released.
   @SuppressWarnings("ThreadSafe") // Non-unmounting VarHandle spin-gate.
   private volatile boolean gateLocked;
 
+  // Value encoding per registered thread (guarded by gateLocked spin-gate):
+  //   Integer 0          : registered, interrupts allowed, 0 in-flight interrupts (JLS-cached)
+  //   Integer (+k, k > 0): registered, interrupts allowed, k in-flight interrupts
+  //   Integer (-k, k > 0): registered, interrupts sealed, k in-flight interrupts (thread may park)
+  //   INTERRUPT_SEALED   : registered, interrupts sealed, 0 in-flight interrupts
   @SuppressWarnings("ThreadSafe") // Guarded by gateLocked spin-gate.
-  private final Set<Thread> registeredThreads = Collections.newSetFromMap(new IdentityHashMap<>());
+  private final IdentityHashMap<Thread, Object> registeredThreads = new IdentityHashMap<>();
 
   @SuppressWarnings("ThreadSafe") // Written under the gateLocked spin-gate; volatile for isShutdown().
   private volatile boolean shutdown;
@@ -85,11 +90,6 @@ final class ScopeThreadFlock implements AutoCloseable {
 
   ScopeThreadFlock(Thread owner) {
     this.owner = requireNonNull(owner, "owner");
-  }
-
-  // Temporary compatibility constructor until Scope migrates to ScopeThreadFlock(Thread).
-  ScopeThreadFlock(@Nullable String unusedName) {
-    this(Thread.currentThread());
   }
 
   private void acquireGate() {
@@ -115,22 +115,13 @@ final class ScopeThreadFlock implements AutoCloseable {
   }
 
   /**
-   * Registers a thread with this flock.
-   *
-   * @throws IllegalStateException if this flock is already shutdown or closed, or if {@code thread}
-   *     is already registered in this flock
-   */
-  void register(Thread thread) {
-    checkState(tryRegister(thread), "Flock is shutdown or closed");
-  }
-
-  /**
    * Attempts to register a thread with this flock, returning {@code false} if this flock is already
    * shutdown or closed.
    *
    * <p>Registration is atomic with respect to {@link #shutdown()}: a call that returns {@code true}
    * registered {@code thread} before shutdown, so a later {@link #interruptAll()} reaches it and
-   * {@link #close()} waits for it. Callers should register unstarted threads before starting them.
+   * {@link #close()} waits for it. Callers should register each fresh unstarted {@link Thread}
+   * instance at most once per flock before starting it.
    *
    * @throws IllegalStateException if {@code thread} is already registered in this flock
    */
@@ -142,7 +133,7 @@ final class ScopeThreadFlock implements AutoCloseable {
       if (shutdown) {
         return false;
       }
-      added = registeredThreads.add(thread);
+      added = registeredThreads.putIfAbsent(thread, 0) == null;
     } finally {
       releaseGate();
     }
@@ -154,21 +145,29 @@ final class ScopeThreadFlock implements AutoCloseable {
   void unregister(Thread thread) {
     requireNonNull(thread, "thread");
     boolean unparkOwner;
+    boolean unparkTarget;
     acquireGate();
     try {
+      Object removed = registeredThreads.remove(thread);
       // Wake the owner only for the removal that empties a shut-down flock. close() shuts down
       // before it first checks for emptiness, so the owner cannot be waiting on an open flock, and
       // waking it at any other time would hand it a permit it is not waiting for. The owner can
       // still be left an unused permit if the flock empties after shutdown() but before close()
       // parks; close() re-checks in a loop, and like any park() caller the owner must tolerate a
       // spurious wake-up later.
-      unparkOwner = registeredThreads.remove(thread) && shutdown && registeredThreads.isEmpty();
+      unparkOwner = removed != null && shutdown && registeredThreads.isEmpty();
+      // Intentionally self-defending beyond Scope's self-unregister discipline: if a direct caller
+      // ever unregisters a thread cross-thread while it is parked in sealCurrentThreadInterrupts(),
+      // unparking it here prevents an indefinite park without extra state or locks.
+      unparkTarget = removed instanceof Integer count && count < 0;
     } finally {
       releaseGate();
     }
+    if (unparkTarget) {
+      unparkThreadIsolated(thread);
+    }
     if (unparkOwner) {
-      Exceptions.runIsolated(
-          () -> LockSupport.unpark(owner), failure -> logUnparkFailure(owner, failure));
+      unparkThreadIsolated(owner);
     }
   }
 
@@ -216,8 +215,86 @@ final class ScopeThreadFlock implements AutoCloseable {
     }
   }
 
-  /** Interrupts all active threads currently registered in this flock. */
-  @SuppressWarnings("Interruption") // Intentionally interrupting the threads.
+  /**
+   * Interrupts {@code thread} if it is currently registered in this flock and has not sealed
+   * interrupts via {@link #sealCurrentThreadInterrupts()}, isolating any throw from {@link
+   * Thread#interrupt()}.
+   */
+  void interruptIfUnsealed(Thread thread) {
+    requireNonNull(thread, "thread");
+    boolean claimed = false;
+    acquireGate();
+    try {
+      if (registeredThreads.get(thread) instanceof Integer count && count >= 0) {
+        registeredThreads.put(thread, count + 1);
+        claimed = true;
+      }
+    } finally {
+      releaseGate();
+    }
+    if (!claimed) {
+      return;
+    }
+    try {
+      interruptThreadIsolated(thread);
+    } finally {
+      releaseInFlightInterrupt(thread);
+    }
+  }
+
+  /**
+   * Permanently seals Strands-internal virtual-thread interruption for the calling thread in this
+   * flock and uninterruptibly drains any already in-flight {@link #interruptIfUnsealed(Thread)} or
+   * {@link #interruptAll()} calls targeting it, preserving the calling thread's interrupt status.
+   *
+   * <p>The thread remains registered in this flock until {@link #unregister(Thread)} so {@link
+   * #close()} still waits for Stage 5 finalization (listeners or unhandled-exception handlers) to
+   * complete.
+   */
+  void sealCurrentThreadInterrupts() {
+    Thread self = Thread.currentThread();
+    boolean mustWait = false;
+    acquireGate();
+    try {
+      if (registeredThreads.get(self) instanceof Integer count) {
+        if (count == 0) {
+          registeredThreads.put(self, INTERRUPT_SEALED);
+        } else {
+          // Guard count > 0 so abnormal re-entry during SEALING(-k) preserves monotonic sealing
+          // instead of negating -k back to +k (unsealing).
+          if (count > 0) {
+            registeredThreads.put(self, -count);
+          }
+          mustWait = true;
+        }
+      }
+    } finally {
+      releaseGate();
+    }
+    if (!mustWait) {
+      return;
+    }
+    // Unmountably await in-flight cross-thread interrupt() calls so a sibling VT that unmounts
+    // inside an interrupt blocker or logging can remount and release its slot without deadlocking
+    // the single-execution permit. Preserve interrupt status around LockSupport.park so callers
+    // can observe or explicitly scrub interrupt status after sealing.
+    boolean wasInterrupted = false;
+    try {
+      while (isSealDrainPending(self)) {
+        if (Thread.interrupted()) {
+          wasInterrupted = true;
+          continue;
+        }
+        LockSupport.park(this);
+      }
+    } finally {
+      if (wasInterrupted) {
+        Thread.currentThread().interrupt();
+      }
+    }
+  }
+
+  /** Interrupts all currently registered threads in this flock that have not sealed interrupts. */
   void interruptAll() {
     Thread[] snapshot;
     acquireGate();
@@ -227,24 +304,75 @@ final class ScopeThreadFlock implements AutoCloseable {
       if (registeredThreads.isEmpty()) {
         return;
       }
-      snapshot = registeredThreads.toArray(new Thread[0]);
+      snapshot = registeredThreads.keySet().toArray(new Thread[0]);
     } finally {
       releaseGate();
     }
     // Interrupting a virtual thread can resubmit it to its scheduler or invoke an NIO interrupt
-    // blocker, so it happens outside the gate and isolates per-thread failures so every remaining
-    // thread in the snapshot still receives interruption. A thread may therefore be interrupted
-    // after its unregister() has returned; Scope tolerates this because unregistering is the last
-    // thing each of its threads does.
+    // blocker, so each thread is claimed, interrupted under passive isolation, and released outside
+    // the snapshot gate via interruptIfUnsealed(). Threads that seal or unregister before the loop
+    // reaches them are skipped cleanly, and any in-flight interrupt is drained by
+    // sealCurrentThreadInterrupts().
     for (Thread thread : snapshot) {
-      Exceptions.runIsolated(thread::interrupt, failure -> logInterruptFailure(thread, failure));
+      interruptIfUnsealed(thread);
     }
   }
 
+  private boolean isSealDrainPending(Thread thread) {
+    acquireGate();
+    try {
+      return registeredThreads.get(thread) instanceof Integer count && count < 0;
+    } finally {
+      releaseGate();
+    }
+  }
+
+  private void releaseInFlightInterrupt(Thread thread) {
+    boolean unparkTarget;
+    acquireGate();
+    try {
+      unparkTarget = decrementInFlightLocked(thread);
+    } finally {
+      releaseGate();
+    }
+    if (unparkTarget) {
+      unparkThreadIsolated(thread);
+    }
+  }
+
+  private boolean decrementInFlightLocked(Thread thread) {
+    // Intentionally self-defending beyond tryRegister's single-use Thread contract: checking
+    // count == 0 prevents decrementing past zero if a direct caller unregisters and re-registers
+    // the same Thread instance while an interrupt is still in flight.
+    if (!(registeredThreads.get(thread) instanceof Integer count) || count == 0) {
+      return false;
+    }
+    if (count > 0) {
+      registeredThreads.put(thread, count - 1);
+      return false;
+    }
+    if (count == -1) {
+      registeredThreads.put(thread, INTERRUPT_SEALED);
+      return true;
+    }
+    registeredThreads.put(thread, count + 1);
+    return false;
+  }
+
+  private static void unparkThreadIsolated(Thread thread) {
+    Exceptions.runIsolated(
+        () -> LockSupport.unpark(thread), failure -> logUnparkFailure(thread, failure));
+  }
+
+  @SuppressWarnings("Interruption") // Intentionally interrupting registered flock threads.
+  private static void interruptThreadIsolated(Thread thread) {
+    Exceptions.runIsolated(thread::interrupt, failure -> logInterruptFailure(thread, failure));
+  }
+
   // Logs thread name only: Thread.getName() is final, avoiding hostile Thread.toString() overrides.
-  private static void logUnparkFailure(Thread owner, Throwable failure) {
+  private static void logUnparkFailure(Thread thread, Throwable failure) {
     logger.atSevere().atMostEvery(1, MINUTES).withCause(failure).log(
-        "Unexpected exception unparking flock owner %s", owner.getName());
+        "Unexpected exception unparking thread %s", thread.getName());
   }
 
   // Logs thread name only: Thread.getName() is final, avoiding hostile Thread.toString() overrides.

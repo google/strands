@@ -62,7 +62,10 @@ java_test(
     name = "UnsafeConcurrentExecutionTest",
     size = "small",
     srcs = ["UnsafeConcurrentExecutionTest.java"],
-    jvm_flags = ["-Dcom.google.async.strands.allowUnsafeConcurrentExecution=true"],
+    jvm_flags = [
+        "-Dcom.google.async.strands.allowUnsafeConcurrentExecution=true",
+        "-Djdk.virtualThreadScheduler.parallelism=2",
+    ],
     test_class = "com.google.async.strands.UnsafeConcurrentExecutionTest",
     deps = [
         "//src/main/java/com/google/async/strands",

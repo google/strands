@@ -17,13 +17,15 @@
 package com.google.async.strands;
 
 import static java.util.Objects.requireNonNull;
+import static java.util.concurrent.TimeUnit.NANOSECONDS;
 
 import com.google.async.strands.Gatherers.Pusher;
 import java.time.Duration;
-import java.util.Set;
+import java.util.Map;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Gatherer;
@@ -66,11 +68,12 @@ final class UnorderedGatherer<
   private final Duration timeout;
   private final Semaphore concurrency;
   private final Transform<? super T, ? extends V, ? extends Throwable> mapper;
-  private final BlockingQueue<Result<V>> results;
-  private final Set<Strand<?>> active;
+  private final BlockingQueue<AbstractStrand<V>> completed;
+  private final Map<Strand<?>, AbstractStrand.ListenerRegistration> active;
   private final Semaphore bufferCapacity;
   private final Gatherers.Pusher<V, R> pusher;
   private final AtomicInteger pending;
+  private volatile boolean cancelled;
 
   private UnorderedGatherer(
       FluentGatherer.Options options,
@@ -80,8 +83,8 @@ final class UnorderedGatherer<
     this.timeout = options.timeout();
     this.concurrency = new Semaphore(options.concurrencyLimit());
     this.mapper = mapper;
-    this.results = new LinkedBlockingQueue<>(options.bufferSize());
-    this.active = ConcurrentHashMap.newKeySet();
+    this.completed = new LinkedBlockingQueue<>(options.bufferSize());
+    this.active = new ConcurrentHashMap<>();
     this.bufferCapacity = new Semaphore(options.bufferSize());
     this.pusher = pusher;
     this.pending = new AtomicInteger(0);
@@ -96,7 +99,7 @@ final class UnorderedGatherer<
    * @return false if the downstream is rejecting further elements.
    */
   boolean integrate(T element, Gatherer.Downstream<? super R> downstream) {
-    if (!flush(downstream)) {
+    if (cancelled || !flush(downstream)) {
       return false;
     }
 
@@ -109,7 +112,7 @@ final class UnorderedGatherer<
     }
 
     // Double check if we should still proceed.
-    if (!flush(downstream)) {
+    if (cancelled || !flush(downstream)) {
       bufferCapacity.release();
       return false;
     }
@@ -130,34 +133,54 @@ final class UnorderedGatherer<
               } finally {
                 concurrency.release();
               }
-            });
-    if (!strand.pushCallback(
-        () -> {
-          results.add(requireNonNull(strand.result()));
+            },
+            ScopeExitPolicy.CANCEL_AND_DISCARD,
+            /* uniformlyUndelivered= */ false);
+    try {
+      strand.start();
+    } catch (Throwable t) {
+      pending.decrementAndGet();
+      bufferCapacity.release();
+      cancelAll();
+      throw t;
+    }
+    AbstractStrand.ListenerRegistration reg =
+        strand.registerListener(() -> {
+          if (cancelled) {
+            return;
+          }
+          completed.add(strand);
           active.remove(strand);
           bufferCapacity.release();
-        })) {
-      throw new StrandsInternalStateException("Callback not appended on unstarted strand");
+        });
+    if (reg == null) {
+      if (!cancelled) {
+        completed.add(strand);
+        bufferCapacity.release();
+      }
+    } else {
+      active.put(strand, reg);
+      if (strand.state().isTerminal()) {
+        // Under parallel execution, the completion listener can run active.remove(strand) before
+        // active.put(strand, reg) commits; re-check to preserve bounded retention.
+        active.remove(strand, reg);
+      }
     }
-    active.add(strand);
-    strand.start();
 
     if (!timeout.isZero()) {
-      // If there's a timeout, start a new framework internal thread to handle timing out the
-      // strand. We use a framework internal thread here to avoid tasks blocking actual timeout
-      // handling. This is safe as this logic doesn't affect data sharing within the scope.
-      scope.startFrameworkInternalThread(
-          () -> {
-            try {
-              Thread.sleep(timeout);
-            } catch (InterruptedException e) {
-              Thread.currentThread().interrupt(); // Reset the interrupted status.
-            } finally {
-              // Note: We can unconditionally attempt this transition because in the case where
-              // the thread was joined successfully, this is guaranteed to have no effect.
-              strand.timeout();
-            }
-          });
+      ScheduledFuture<?> timer =
+          DeadlineTimers.schedule(
+              () -> {
+                var _ = strand.initiateTimeoutFromTimer();
+              },
+              NANOSECONDS.convert(timeout));
+      if (strand.registerListener(
+              () -> {
+                var _ = timer.cancel(false);
+              })
+          == null) {
+        var _ = timer.cancel(false);
+      }
     }
   }
 
@@ -169,10 +192,16 @@ final class UnorderedGatherer<
    * @param downstream the downstream to push the results to
    */
   void finish(Gatherer.Downstream<? super R> downstream) {
-    while (pending.get() > 0) {
+    if (cancelled || downstream.isRejecting()) {
+      cancelAll();
+      return;
+    }
+    while (!cancelled && pending.get() > 0) {
       try {
-        Result<V> result = results.take();
+        AbstractStrand<V> strand = completed.take();
         pending.decrementAndGet();
+        Result<V> result = requireNonNull(strand.terminalResult());
+        strand.markOutcomeDelivered();
         try {
           if (!pusher.push(result, downstream)) {
             cancelAll();
@@ -188,7 +217,9 @@ final class UnorderedGatherer<
         return;
       }
     }
-    var _ = flush(downstream);
+    if (!cancelled) {
+      var _ = flush(downstream);
+    }
   }
 
   /**
@@ -198,9 +229,11 @@ final class UnorderedGatherer<
    * @return false if the downstream is rejecting further elements.
    */
   private boolean flush(Gatherer.Downstream<? super R> downstream) {
-    Result<V> res;
-    while ((res = results.poll()) != null) {
+    AbstractStrand<V> strand;
+    while ((strand = completed.poll()) != null) {
       pending.decrementAndGet();
+      Result<V> res = requireNonNull(strand.terminalResult());
+      strand.markOutcomeDelivered();
       try {
         if (!pusher.push(res, downstream)) {
           cancelAll();
@@ -218,11 +251,15 @@ final class UnorderedGatherer<
     return true;
   }
 
-  /** Cancels all active strands and clears the buffer. */
+  /** Detaches listeners, cancels all active strands, and clears the buffer. */
   private void cancelAll() {
-    for (Strand<?> strand : active) {
-      strand.cancel();
+    cancelled = true;
+    for (Map.Entry<Strand<?>, AbstractStrand.ListenerRegistration> entry : active.entrySet()) {
+      entry.getValue().close();
+      entry.getKey().cancel();
     }
     active.clear();
+    completed.clear();
+    pending.set(0);
   }
 }

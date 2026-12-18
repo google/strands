@@ -21,6 +21,7 @@ import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.junit.Assert.assertThrows;
 
 import com.google.async.strands.Environment.UnhandledSource;
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Sets;
 import java.io.IOException;
 import java.time.Duration;
@@ -53,6 +54,7 @@ public final class ExceptionsTest {
   }
 
   private static void attachAndAssertInterrupted(Throwable stopCause, Throwable unwinding) {
+    assertThat(Thread.currentThread().isInterrupted()).isFalse();
     try {
       Exceptions.attachUnwindingFailure(stopCause, unwinding);
       assertThat(Thread.currentThread().isInterrupted()).isTrue();
@@ -62,12 +64,22 @@ public final class ExceptionsTest {
   }
 
   private static List<Throwable> escalate(UnhandledSource expectedSource, Throwable unwinding) {
+    return escalate(expectedSource, unwinding, /* interruptStateDuringHandler= */ null);
+  }
+
+  private static List<Throwable> escalate(
+      UnhandledSource expectedSource,
+      Throwable unwinding,
+      @Nullable List<Boolean> interruptStateDuringHandler) {
     List<UnhandledSource> sources = new ArrayList<>();
     List<Throwable> escalated = new ArrayList<>();
     Exceptions.escalateUnwindingFailure(
         (source, cause) -> {
           sources.add(source);
           escalated.add(cause);
+          if (interruptStateDuringHandler != null) {
+            interruptStateDuringHandler.add(Thread.currentThread().isInterrupted());
+          }
         },
         expectedSource,
         unwinding);
@@ -79,8 +91,57 @@ public final class ExceptionsTest {
 
   private static List<Throwable> escalateAndAssertInterrupted(
       UnhandledSource expectedSource, Throwable unwinding) {
+    return escalateAndAssertInterrupted(
+        expectedSource, unwinding, /* interruptStateDuringHandler= */ null);
+  }
+
+  private static List<Throwable> escalateAndAssertInterrupted(
+      UnhandledSource expectedSource,
+      Throwable unwinding,
+      @Nullable List<Boolean> interruptStateDuringHandler) {
+    assertThat(Thread.currentThread().isInterrupted()).isFalse();
     try {
-      List<Throwable> escalated = escalate(expectedSource, unwinding);
+      List<Throwable> escalated = escalate(expectedSource, unwinding, interruptStateDuringHandler);
+      assertThat(Thread.currentThread().isInterrupted()).isTrue();
+      return escalated;
+    } finally {
+      var _ = Thread.interrupted();
+    }
+  }
+
+  private static List<Throwable> escalatePair(
+      UnhandledSource expectedSource,
+      @Nullable Throwable primary,
+      @Nullable Throwable secondary,
+      @Nullable List<Boolean> interruptStateDuringHandler) {
+    List<UnhandledSource> sources = new ArrayList<>();
+    List<Throwable> escalated = new ArrayList<>();
+    Exceptions.escalateUnwindingFailures(
+        (source, cause) -> {
+          sources.add(source);
+          escalated.add(cause);
+          if (interruptStateDuringHandler != null) {
+            interruptStateDuringHandler.add(Thread.currentThread().isInterrupted());
+          }
+        },
+        expectedSource,
+        primary,
+        secondary);
+    for (UnhandledSource recorded : sources) {
+      assertThat(recorded).isEqualTo(expectedSource);
+    }
+    return escalated;
+  }
+
+  private static List<Throwable> escalatePairAndAssertInterrupted(
+      UnhandledSource expectedSource,
+      @Nullable Throwable primary,
+      @Nullable Throwable secondary,
+      @Nullable List<Boolean> interruptStateDuringHandler) {
+    assertThat(Thread.currentThread().isInterrupted()).isFalse();
+    try {
+      List<Throwable> escalated =
+          escalatePair(expectedSource, primary, secondary, interruptStateDuringHandler);
       assertThat(Thread.currentThread().isInterrupted()).isTrue();
       return escalated;
     } finally {
@@ -397,18 +458,88 @@ public final class ExceptionsTest {
     assertThat(eeRoot.getSuppressed()).isEmpty();
     assertThat(nestedEeRoot.getSuppressed()).isEmpty();
 
-    // Batch dedup against a primary that already carries suppressed entries appends only the new
-    // wrapper-carried failure.
-    IOException batchNew = new IOException("batch-new");
-    FailedTaskException batchWrapper = new FailedTaskException(secondary);
-    batchWrapper.addSuppressed(extra1);
-    batchWrapper.addSuppressed(batchNew);
-    Exceptions.addSuppressedSafe(primary, batchWrapper);
+    // Intra-call dedup onto a fresh empty primary exercises drainToPrimary's seenCandidates on the
+    // addAllSuppressedIfAbsent(existing.length == 0) fast path.
+    IOException emptyPrimary = new IOException("empty-primary");
+    IOException dupInCall = new IOException("dup-in-call");
+    FailedTaskException dupWrapper = new FailedTaskException(dupInCall);
+    dupWrapper.addSuppressed(dupInCall);
+    Exceptions.addSuppressedSafe(emptyPrimary, dupWrapper);
+    assertThat(emptyPrimary.getSuppressed()).asList().containsExactly(dupInCall);
+  }
+
+  @Test
+  public void addAllSuppressedSafe_batchesOrderDedupUnwrapAndCycleGuards() {
+    IOException primary = new IOException("primary");
+    ImmutableList<Throwable> emptySecondaries = ImmutableList.of();
+    assertThat(
+            assertThrows(
+                NullPointerException.class,
+                () -> Exceptions.addAllSuppressedSafe(null, emptySecondaries)))
+        .hasMessageThat()
+        .isEqualTo("primary");
+    assertThat(
+            assertThrows(
+                NullPointerException.class, () -> Exceptions.addAllSuppressedSafe(primary, null)))
+        .hasMessageThat()
+        .isEqualTo("secondaries");
+    assertThat(
+            assertThrows(
+                NullPointerException.class, () -> Exceptions.addAllSuppressedSafe(null, null)))
+        .hasMessageThat()
+        .isEqualTo("primary");
+    List<Throwable> nullOnly = Collections.singletonList(null);
+    assertThat(
+            assertThrows(
+                NullPointerException.class,
+                () -> Exceptions.addAllSuppressedSafe(primary, nullOnly)))
+        .hasMessageThat()
+        .isEqualTo("secondary");
+
+    Exceptions.addAllSuppressedSafe(primary, emptySecondaries);
+    assertThat(primary.getSuppressed()).isEmpty();
+
+    IOException first = new IOException("first");
+    List<Throwable> firstThenNull = Arrays.asList(first, null);
+    assertThat(
+            assertThrows(
+                NullPointerException.class,
+                () -> Exceptions.addAllSuppressedSafe(primary, firstThenNull)))
+        .hasMessageThat()
+        .isEqualTo("secondary");
+    List<Throwable> nullThenFirst = Arrays.asList(null, first);
+    assertThat(
+            assertThrows(
+                NullPointerException.class,
+                () -> Exceptions.addAllSuppressedSafe(primary, nullThenFirst)))
+        .hasMessageThat()
+        .isEqualTo("secondary");
+    assertThat(primary.getSuppressed()).isEmpty();
+
+    Exceptions.addAllSuppressedSafe(primary, ImmutableList.of(first));
+    assertThat(primary.getSuppressed()).asList().containsExactly(first);
+
+    IOException second = new IOException("second");
+    IOException wrappedRoot = new IOException("wrapped-root");
+    IOException wrappedExtra = new IOException("wrapped-extra");
+    FailedTaskException wrapped = new FailedTaskException(wrappedRoot);
+    wrapped.addSuppressed(wrappedExtra);
+    IOException eeRoot = new IOException("ee-root");
+    IOException eeExtra = new IOException("ee-extra");
+    ExecutionException wrappedEe = new ExecutionException(eeRoot);
+    wrappedEe.addSuppressed(eeExtra);
+    IOException cycle = new IOException("cycle", primary);
+    IOException third = new IOException("third");
+
+    Exceptions.addAllSuppressedSafe(
+        primary,
+        ImmutableList.of(second, primary, first, wrapped, wrappedEe, second, cycle, third));
     assertThat(primary.getSuppressed())
         .asList()
-        .containsExactly(
-            secondary, extra1, extra2, eeRoot, eeExtra, nestedEeRoot, nestedEeExtra, batchNew)
+        .containsExactly(first, second, wrappedRoot, wrappedExtra, eeRoot, eeExtra, third)
         .inOrder();
+    assertThat(wrappedRoot.getSuppressed()).isEmpty();
+    assertThat(eeRoot.getSuppressed()).isEmpty();
   }
 
   @Test
@@ -532,16 +663,6 @@ public final class ExceptionsTest {
         .containsExactly(innerSecondary, wrapsSecondary)
         .inOrder();
     assertThat(innerSecondary.getSuppressed()).isEmpty();
-
-    // Wrapper whose cause reaches primary still attaches its unrelated cleanup onto primary.
-    RuntimeException basePrimary = new RuntimeException("base-primary");
-    RuntimeException secondaryReachingPrimary =
-        new RuntimeException("reaches-primary", basePrimary);
-    IOException wrapperCleanup = new IOException("wrapper-cleanup");
-    FailedTaskException reachingWrap = new FailedTaskException(secondaryReachingPrimary);
-    reachingWrap.addSuppressed(wrapperCleanup);
-    Exceptions.addSuppressedSafe(basePrimary, reachingWrap);
-    assertThat(basePrimary.getSuppressed()).asList().containsExactly(wrapperCleanup);
 
     // Cause-chain ancestor dedup (3-hop chains including wrapper causes) skips primary (hop 0),
     // midDomain (hop 1), deepCauseEe (hop 2), and sharedRoot (hop 3) without stripping primary or
@@ -820,8 +941,9 @@ public final class ExceptionsTest {
             NullPointerException.class, () -> Exceptions.addSuppressedIfAbsent(target, null));
     assertThat(nullAddCandidate).hasMessageThat().isEqualTo("candidate");
     Exceptions.addSuppressedIfAbsent(target, candidate1);
-    // Duplicate is a no-op.
+    // Duplicates at index 0 and index >= 1 are both no-ops.
     Exceptions.addSuppressedIfAbsent(target, candidate1);
+    Exceptions.addSuppressedIfAbsent(target, candidate2);
     Exceptions.addSuppressedIfAbsent(target, candidate2);
     assertThat(target.getSuppressed()).asList().containsExactly(candidate1, candidate2).inOrder();
     RuntimeException noSup = suppressionDisabledException("no-sup");
@@ -1071,8 +1193,7 @@ public final class ExceptionsTest {
     // Eager null checks run before mutating thread interrupt status.
     InterruptedException ie = new InterruptedException("ie");
     NullPointerException nullStopCause =
-        assertThrows(
-            NullPointerException.class, () -> Exceptions.attachUnwindingFailure(null, ie));
+        assertThrows(NullPointerException.class, () -> Exceptions.attachUnwindingFailure(null, ie));
     assertThat(nullStopCause).hasMessageThat().isEqualTo("stopCause");
     NullPointerException nullUnwinding =
         assertThrows(
@@ -1083,6 +1204,42 @@ public final class ExceptionsTest {
     // Bare InterruptedException fast path absorbs and restores interrupt status.
     attachAndAssertInterrupted(stopCause, new InterruptedException("bare-ie"));
     assertThat(stopCause.getSuppressed()).isEmpty();
+
+    // 3-arg attachUnwindingFailure(..., restoreInterrupt = false): absorbs bare IE fast path and
+    // wrapped/suppressed traversal path without setting interrupt, while preserving pre-existing
+    // interrupt status.
+    RuntimeException deferredStop = new RuntimeException("deferred-stop");
+    Exceptions.attachUnwindingFailure(
+        deferredStop, new InterruptedException("bare-deferred-ie"), /* restoreInterrupt= */ false);
+    assertThat(deferredStop.getSuppressed()).isEmpty();
+    assertThat(Thread.currentThread().isInterrupted()).isFalse();
+
+    IOException deferredCleanup = new IOException("deferred-cleanup");
+    InterruptedException supDeferredIe = new InterruptedException("sup-deferred-ie");
+    supDeferredIe.addSuppressed(deferredCleanup);
+    Exceptions.attachUnwindingFailure(deferredStop, supDeferredIe, /* restoreInterrupt= */ false);
+    IOException wrappedDeferredCleanup = new IOException("wrapped-deferred-cleanup");
+    FailedTaskException wrappedDeferredIe =
+        new FailedTaskException(new InterruptedException("wrapped-deferred-ie"));
+    wrappedDeferredIe.addSuppressed(wrappedDeferredCleanup);
+    Exceptions.attachUnwindingFailure(
+        deferredStop, wrappedDeferredIe, /* restoreInterrupt= */ false);
+    assertThat(deferredStop.getSuppressed())
+        .asList()
+        .containsExactly(deferredCleanup, wrappedDeferredCleanup)
+        .inOrder();
+    assertThat(Thread.currentThread().isInterrupted()).isFalse();
+
+    Thread.currentThread().interrupt();
+    try {
+      Exceptions.attachUnwindingFailure(
+          deferredStop,
+          new InterruptedException("pre-int-deferred"),
+          /* restoreInterrupt= */ false);
+      assertThat(Thread.currentThread().isInterrupted()).isTrue();
+    } finally {
+      var _ = Thread.interrupted();
+    }
 
     // Plain non-IE fast path attaches without setting interrupt; self, 2-hop cause-chain ancestor,
     // and reachable cycle are skipped while wrapper-carried cleanup is preserved.
@@ -1157,8 +1314,7 @@ public final class ExceptionsTest {
     wrapperAncestor.addSuppressed(ancestorWrapperSup);
     wrapperAncestor.addSuppressed(new InterruptedException("ancestor-wrapper-ie"));
     RuntimeException stopWrapperMid = new RuntimeException("stop-wrap-mid", wrapperAncestor);
-    RuntimeException stopWithWrapperAncestor =
-        new RuntimeException("stop-wrap", stopWrapperMid);
+    RuntimeException stopWithWrapperAncestor = new RuntimeException("stop-wrap", stopWrapperMid);
     IOException outerWrapperCleanup = new IOException("outer-wrapper-cleanup");
     FailedTaskException wrappingAncestor = new FailedTaskException(wrapperAncestor);
     wrappingAncestor.addSuppressed(outerWrapperCleanup);
@@ -1334,8 +1490,7 @@ public final class ExceptionsTest {
     assertThat(nullHandler).hasMessageThat().isEqualTo("handler");
     NullPointerException nullSource =
         assertThrows(
-            NullPointerException.class,
-            () -> Exceptions.escalateUnwindingFailure(noop, null, ie));
+            NullPointerException.class, () -> Exceptions.escalateUnwindingFailure(noop, null, ie));
     assertThat(nullSource).hasMessageThat().isEqualTo("source");
     NullPointerException nullUnwinding =
         assertThrows(
@@ -1417,24 +1572,6 @@ public final class ExceptionsTest {
         .inOrder();
     assertThat(innerEeCause.getSuppressed()).isEmpty();
     assertThat(Thread.currentThread().isInterrupted()).isFalse();
-
-    // The shape try-with-resources produces around await(): a FailedTaskException carrying the
-    // close failure. The handler gets the unwrapped failure once with the close failure
-    // suppressed on it, which is what Exceptions.unwrap gives an open scope for the same input.
-    IOException awaitFailure = new IOException("await-failure");
-    IllegalStateException closeFailure = new IllegalStateException("close-failure");
-    FailedTaskException awaitWrapper = new FailedTaskException(awaitFailure);
-    awaitWrapper.addSuppressed(closeFailure);
-    assertThat(escalate(UnhandledSource.UNHANDLED_CONTINUATION_SLICE_FAILURE, awaitWrapper))
-        .containsExactly(awaitFailure);
-    assertThat(awaitFailure.getSuppressed()).asList().containsExactly(closeFailure);
-
-    IOException openScopeFailure = new IOException("await-failure");
-    IllegalStateException openScopeCloseFailure = new IllegalStateException("close-failure");
-    FailedTaskException openScopeWrapper = new FailedTaskException(openScopeFailure);
-    openScopeWrapper.addSuppressed(openScopeCloseFailure);
-    assertThat(Exceptions.unwrap(openScopeWrapper)).isSameInstanceAs(openScopeFailure);
-    assertThat(openScopeFailure.getSuppressed()).asList().containsExactly(openScopeCloseFailure);
 
     // An outer wrapper that also carries its own inner wrapper: the inner wrapper is drained once,
     // in its turn, so the entries arrive in the same order unwrap gives an open scope.
@@ -1549,8 +1686,8 @@ public final class ExceptionsTest {
         .containsExactly(shared);
     assertThat(shared.getSuppressed()).asList().containsExactly(cycCleanup);
 
-    // Throwing handler that clears thread interrupt still receives all subsequent failures and
-    // preserves the thread's interrupted status (assertions run outside passive isolation).
+    // Throwing handler on the slow path still receives all subsequent failures and preserves both
+    // absorbed-IE and pre-existing thread interrupts (assertions run outside passive isolation).
     IOException first = new IOException("first");
     IOException second = new IOException("second");
     InterruptedException throwingTestIe = new InterruptedException("throwing-test-ie");
@@ -1558,12 +1695,13 @@ public final class ExceptionsTest {
     throwingTestIe.addSuppressed(second);
     List<UnhandledSource> recordedSources = new ArrayList<>();
     List<Throwable> delivered = new ArrayList<>();
+    List<Boolean> handlerSawInterrupted = new ArrayList<>();
     try {
       Exceptions.escalateUnwindingFailure(
           (source, cause) -> {
             recordedSources.add(source);
             delivered.add(cause);
-            var _ = Thread.interrupted();
+            handlerSawInterrupted.add(Thread.currentThread().isInterrupted());
             throw new IllegalStateException("handler boom");
           },
           UnhandledSource.UNDELIVERED_CANCELLATION_CLEANUP_FAILURE,
@@ -1577,6 +1715,34 @@ public final class ExceptionsTest {
             UnhandledSource.UNDELIVERED_CANCELLATION_CLEANUP_FAILURE,
             UnhandledSource.UNDELIVERED_CANCELLATION_CLEANUP_FAILURE);
     assertThat(delivered).containsExactly(first, second).inOrder();
+    assertThat(handlerSawInterrupted).containsExactly(false, false);
+
+    // Pre-interrupted non-IE wrapped failure on the slow path (Exceptions.java:293): a throwing
+    // handler that clears Thread.interrupted() must still have the pre-existing interrupt restored.
+    IOException preIntSlowRoot = new IOException("preint-slow-root");
+    FailedTaskException preIntSlowWrapped = new FailedTaskException(preIntSlowRoot);
+    List<UnhandledSource> preIntSlowSources = new ArrayList<>();
+    List<Throwable> preIntSlowDelivered = new ArrayList<>();
+    List<Boolean> preIntSlowCleared = new ArrayList<>();
+    Thread.currentThread().interrupt();
+    try {
+      Exceptions.escalateUnwindingFailure(
+          (source, cause) -> {
+            preIntSlowSources.add(source);
+            preIntSlowDelivered.add(cause);
+            preIntSlowCleared.add(Thread.interrupted());
+            throw new IllegalStateException("preint-slow-handler-boom");
+          },
+          UnhandledSource.UNDELIVERED_CANCELLATION_CLEANUP_FAILURE,
+          preIntSlowWrapped);
+      assertThat(Thread.currentThread().isInterrupted()).isTrue();
+    } finally {
+      var _ = Thread.interrupted();
+    }
+    assertThat(preIntSlowSources)
+        .containsExactly(UnhandledSource.UNDELIVERED_CANCELLATION_CLEANUP_FAILURE);
+    assertThat(preIntSlowDelivered).containsExactly(preIntSlowRoot);
+    assertThat(preIntSlowCleared).containsExactly(true);
 
     // Absorbing an InterruptedException does not drain its non-null cause and does not expose
     // traversal-order-dependent interruption inside handler.handle(...), while still restoring
@@ -1588,20 +1754,12 @@ public final class ExceptionsTest {
     ieWithCause.addSuppressed(siblingCleanup);
 
     List<Boolean> handlerObservedInterrupted = new ArrayList<>();
-    List<Throwable> ieEscalated = new ArrayList<>();
-    try {
-      Exceptions.escalateUnwindingFailure(
-          (source, cause) -> {
-            handlerObservedInterrupted.add(Thread.currentThread().isInterrupted());
-            ieEscalated.add(cause);
-          },
-          UnhandledSource.UNDELIVERED_CANCELLATION_CLEANUP_FAILURE,
-          ieWithCause);
-      assertThat(Thread.currentThread().isInterrupted()).isTrue();
-    } finally {
-      var _ = Thread.interrupted();
-    }
-    assertThat(ieEscalated).containsExactly(siblingCleanup);
+    assertThat(
+            escalateAndAssertInterrupted(
+                UnhandledSource.UNDELIVERED_CANCELLATION_CLEANUP_FAILURE,
+                ieWithCause,
+                handlerObservedInterrupted))
+        .containsExactly(siblingCleanup);
     assertThat(handlerObservedInterrupted).containsExactly(false);
 
     RuntimeException stopForIeCause = new RuntimeException("stop-for-ie-cause");
@@ -1614,16 +1772,12 @@ public final class ExceptionsTest {
     FailedTaskException carrierWrapper = new FailedTaskException(carrier);
     carrierWrapper.addSuppressed(new InterruptedException("carried-ie"));
     List<Boolean> carrierHandlerObservedInterrupted = new ArrayList<>();
-    try {
-      Exceptions.escalateUnwindingFailure(
-          (source, cause) ->
-              carrierHandlerObservedInterrupted.add(Thread.currentThread().isInterrupted()),
-          UnhandledSource.UNDELIVERED_CANCELLATION_CLEANUP_FAILURE,
-          carrierWrapper);
-      assertThat(Thread.currentThread().isInterrupted()).isTrue();
-    } finally {
-      var _ = Thread.interrupted();
-    }
+    assertThat(
+            escalateAndAssertInterrupted(
+                UnhandledSource.UNDELIVERED_CANCELLATION_CLEANUP_FAILURE,
+                carrierWrapper,
+                carrierHandlerObservedInterrupted))
+        .containsExactly(carrier);
     assertThat(carrierHandlerObservedInterrupted).containsExactly(false);
     assertThat(carrier.getSuppressed()).isEmpty();
   }
@@ -2035,8 +2189,7 @@ public final class ExceptionsTest {
       // when suppression is enabled, and never mutates any other graph node.
       Throwable[] attachGraph = randomGraph(random, trial + 3000);
       Throwable attachRoot = pickUnwindingRoot(attachGraph, trial);
-      Throwable[] attachNodes =
-          withCarriedFailures(random, attachGraph, attachRoot, trial + 3000);
+      Throwable[] attachNodes = withCarriedFailures(random, attachGraph, attachRoot, trial + 3000);
       int stopIdx = random.nextInt(attachNodes.length);
       Throwable stopCause = attachNodes[stopIdx];
       OracleUnwindingResult expectedAttach = oracleTraverseUnwinding(attachRoot, stopCause);
@@ -2108,21 +2261,32 @@ public final class ExceptionsTest {
   public void runIsolated_isolatesActionAndLoggerFailuresAndPreservesInterrupt() {
     NullPointerException nullAction =
         assertThrows(NullPointerException.class, () -> Exceptions.runIsolated(null, failure -> {}));
-    assertThat(nullAction).hasMessageThat().contains("action");
+    assertThat(nullAction).hasMessageThat().isEqualTo("action");
+    AtomicBoolean nullLoggerActionRan = new AtomicBoolean(false);
     NullPointerException nullLogger =
-        assertThrows(NullPointerException.class, () -> Exceptions.runIsolated(() -> {}, null));
-    assertThat(nullLogger).hasMessageThat().contains("failureLogger");
+        assertThrows(
+            NullPointerException.class,
+            () -> Exceptions.runIsolated(() -> nullLoggerActionRan.set(true), null));
+    assertThat(nullLogger).hasMessageThat().isEqualTo("failureLogger");
+    assertThat(nullLoggerActionRan.get()).isFalse();
 
-    // The logger receives exactly what the action threw, and a normal return logs nothing.
+    // The logger receives exactly what the action threw (RuntimeException or Error), and a normal
+    // return logs nothing.
     RuntimeException actionFailure = new RuntimeException("action failure");
+    AssertionError actionError = new AssertionError("action error");
     List<Throwable> logged = new ArrayList<>();
     Exceptions.runIsolated(
         () -> {
           throw actionFailure;
         },
         logged::add);
+    Exceptions.runIsolated(
+        () -> {
+          throw actionError;
+        },
+        logged::add);
     Exceptions.runIsolated(() -> {}, logged::add);
-    assertThat(logged).containsExactly(actionFailure);
+    assertThat(logged).containsExactly(actionFailure, actionError).inOrder();
     assertThat(Thread.currentThread().isInterrupted()).isFalse();
 
     // Pre-existing interrupt is visible to action and survives an action that clears it (both on
@@ -2130,13 +2294,13 @@ public final class ExceptionsTest {
     AtomicBoolean normalActionSawInterrupt = new AtomicBoolean(false);
     Thread.currentThread().interrupt();
     try {
-      Exceptions.runIsolated(
-          () -> normalActionSawInterrupt.set(Thread.interrupted()), logged::add);
+      Exceptions.runIsolated(() -> normalActionSawInterrupt.set(Thread.interrupted()), logged::add);
       assertThat(normalActionSawInterrupt.get()).isTrue();
       assertThat(Thread.currentThread().isInterrupted()).isTrue();
     } finally {
       var _ = Thread.interrupted();
     }
+    assertThat(logged).hasSize(2);
     AtomicBoolean throwingActionSawInterrupt = new AtomicBoolean(false);
     Thread.currentThread().interrupt();
     try {
@@ -2179,6 +2343,7 @@ public final class ExceptionsTest {
     } finally {
       var _ = Thread.interrupted();
     }
+    assertThat(logged).hasSize(2);
 
     // Action throws on a clean thread; logger interrupts without throwing InterruptedException.
     try {
@@ -2206,17 +2371,26 @@ public final class ExceptionsTest {
       var _ = Thread.interrupted();
     }
 
-    // Action sneaky-throws InterruptedException; the interrupt is restored after logging.
+    // Action sneaky-throws InterruptedException; the logger receives the exact IE while the thread
+    // is still uninterrupted, and the interrupt is restored strictly after logging.
+    InterruptedException actionIe = new InterruptedException("action ie");
+    List<Throwable> loggedActionIe = new ArrayList<>();
+    AtomicBoolean loggerSawInterruptedOnActionIe = new AtomicBoolean(true);
     try {
       Exceptions.runIsolated(
           () -> {
-            throw Exceptions.sneakyThrow(new InterruptedException("action ie"));
+            throw Exceptions.sneakyThrow(actionIe);
           },
-          failure -> {});
+          failure -> {
+            loggedActionIe.add(failure);
+            loggerSawInterruptedOnActionIe.set(Thread.currentThread().isInterrupted());
+          });
       assertThat(Thread.currentThread().isInterrupted()).isTrue();
     } finally {
       var _ = Thread.interrupted();
     }
+    assertThat(loggedActionIe).containsExactly(actionIe);
+    assertThat(loggerSawInterruptedOnActionIe.get()).isFalse();
 
     // Nothing interrupts and the logger throws a non-interruption failure: the thread stays
     // uninterrupted whether that failure is an Error or a RuntimeException.
@@ -2236,5 +2410,305 @@ public final class ExceptionsTest {
           throw new IllegalStateException("logger runtime failure");
         });
     assertThat(Thread.currentThread().isInterrupted()).isFalse();
+  }
+
+  @Test
+  public void escalateUnwindingFailures_unifiesDualFailuresDeduplicatesAndDelaysInterruptRestore() {
+    Environment.UnhandledExceptionHandler noOpHandler = (source, cause) -> {};
+
+    // 0. Eager null validation on (null, null) inputs (so single-failure delegation cannot mask
+    // missing checks) and on InterruptedException inputs without leaking interrupt.
+    assertThat(
+            assertThrows(
+                NullPointerException.class,
+                () ->
+                    Exceptions.escalateUnwindingFailures(
+                        null,
+                        UnhandledSource.UNDELIVERED_CANCELLATION_CLEANUP_FAILURE,
+                        null,
+                        null)))
+        .hasMessageThat()
+        .isEqualTo("handler");
+    assertThat(
+            assertThrows(
+                NullPointerException.class,
+                () -> Exceptions.escalateUnwindingFailures(noOpHandler, null, null, null)))
+        .hasMessageThat()
+        .isEqualTo("source");
+    InterruptedException validationIe = new InterruptedException("validation-ie");
+    assertThat(
+            assertThrows(
+                NullPointerException.class,
+                () ->
+                    Exceptions.escalateUnwindingFailures(
+                        null,
+                        UnhandledSource.UNDELIVERED_CANCELLATION_CLEANUP_FAILURE,
+                        validationIe,
+                        null)))
+        .hasMessageThat()
+        .isEqualTo("handler");
+    assertThat(
+            assertThrows(
+                NullPointerException.class,
+                () -> Exceptions.escalateUnwindingFailures(noOpHandler, null, validationIe, null)))
+        .hasMessageThat()
+        .isEqualTo("source");
+    assertThat(Thread.currentThread().isInterrupted()).isFalse();
+
+    assertThat(escalatePair(UnhandledSource.UNHANDLED_CONTINUATION_SLICE_FAILURE, null, null, null))
+        .isEmpty();
+
+    IOException onlySec = new IOException("only-secondary");
+    assertThat(
+            escalatePair(UnhandledSource.COMPANION_ATTACHMENT_CLOSE_FAILURE, null, onlySec, null))
+        .containsExactly(onlySec);
+    assertThat(
+            escalatePairAndAssertInterrupted(
+                UnhandledSource.COMPANION_ATTACHMENT_CLOSE_FAILURE,
+                null,
+                new InterruptedException("only-sec-ie"),
+                null))
+        .isEmpty();
+
+    IOException onlyPri = new IOException("only-primary");
+    assertThat(escalatePair(UnhandledSource.UNDELIVERED_STRAND_OUTCOME, onlyPri, null, null))
+        .containsExactly(onlyPri);
+    assertThat(
+            escalatePairAndAssertInterrupted(
+                UnhandledSource.UNDELIVERED_STRAND_OUTCOME,
+                new InterruptedException("only-pri-ie"),
+                null,
+                null))
+        .isEmpty();
+
+    IOException sameInstance = new IOException("same-instance");
+    assertThat(
+            escalatePair(
+                UnhandledSource.UNHANDLED_CONTINUATION_SLICE_FAILURE,
+                sameInstance,
+                sameInstance,
+                null))
+        .containsExactly(sameInstance);
+    assertThat(sameInstance.getSuppressed()).isEmpty();
+    InterruptedException sameIe = new InterruptedException("same-ie");
+    assertThat(
+            escalatePairAndAssertInterrupted(
+                UnhandledSource.UNHANDLED_CONTINUATION_SLICE_FAILURE, sameIe, sameIe, null))
+        .isEmpty();
+
+    // 1. Coexisting Stage 3 + Stage 4 non-IE failures: attaches secondary onto primary, escalates
+    // once with exact source.
+    IOException primary1 = new IOException("stage3");
+    IllegalStateException secondary1 = new IllegalStateException("stage4");
+    assertThat(
+            escalatePair(
+                UnhandledSource.UNHANDLED_CONTINUATION_SLICE_FAILURE, primary1, secondary1, null))
+        .containsExactly(primary1);
+    assertThat(primary1.getSuppressed()).asList().containsExactly(secondary1);
+    assertThat(Thread.currentThread().isInterrupted()).isFalse();
+
+    // 1b. Nested wrapped primary (outer -> inner -> root) carrying [inner, outerSup] alongside
+    // secondary preserves [outerSup, innerSup, secNormal] order by skipping already-drained
+    // stripped wrappers (kills strippedWrappers -> ImmutableList.of() at alreadyDrained).
+    IOException wrappedRoot = new IOException("wrapped-root");
+    IllegalStateException innerSup = new IllegalStateException("inner-wrapper-sup");
+    IllegalStateException outerSup = new IllegalStateException("outer-wrapper-sup");
+    FailedTaskException innerWrapper = new FailedTaskException(wrappedRoot);
+    innerWrapper.addSuppressed(innerSup);
+    ExecutionException outerWrapper = new ExecutionException(innerWrapper);
+    outerWrapper.addSuppressed(innerWrapper);
+    outerWrapper.addSuppressed(outerSup);
+    IllegalArgumentException secNormal = new IllegalArgumentException("sec-normal");
+    ExecutionException secWrapper = new ExecutionException(secNormal);
+    secWrapper.addSuppressed(outerWrapper);
+    assertThat(
+            escalatePair(
+                UnhandledSource.UNDELIVERED_CANCELLATION_CLEANUP_FAILURE,
+                outerWrapper,
+                secWrapper,
+                null))
+        .containsExactly(wrappedRoot);
+    assertThat(wrappedRoot.getSuppressed())
+        .asList()
+        .containsExactly(outerSup, innerSup, secNormal)
+        .inOrder();
+
+    // 1b-ii. ExecutionException wrapping an absorbed InterruptedException is unwrapped too.
+    InterruptedException eeIe = new InterruptedException("ee-ie");
+    IOException eeSec = new IOException("ee-sec");
+    assertThat(
+            escalatePairAndAssertInterrupted(
+                UnhandledSource.UNHANDLED_CONTINUATION_SLICE_FAILURE,
+                new ExecutionException(eeIe),
+                eeSec,
+                null))
+        .containsExactly(eeSec);
+
+    // 1c. Cycle-forming secondary (pointing back to primary) is skipped cleanly.
+    IOException cyclePrimary = new IOException("cycle-primary");
+    RuntimeException secCycle = new RuntimeException("sec-cycle", cyclePrimary);
+    assertThat(
+            escalatePair(
+                UnhandledSource.UNDELIVERED_CANCELLATION_CLEANUP_FAILURE,
+                cyclePrimary,
+                secCycle,
+                null))
+        .containsExactly(cyclePrimary);
+    assertThat(cyclePrimary.getSuppressed()).isEmpty();
+
+    // 2. Stage 3 non-IE + Stage 4 InterruptedException (carrying suppressed cleanup): absorbs IE,
+    // attaches its suppressed cleanup onto primary, escalates primary once while thread is NOT
+    // interrupted, then restores interrupt status strictly after handler returns.
+    IOException primary2 = new IOException("stage3-with-restore-ie");
+    InterruptedException secondaryIe = new InterruptedException("stage4-ie");
+    IllegalStateException secIeCleanup = new IllegalStateException("stage4-ie-cleanup");
+    secondaryIe.addSuppressed(secIeCleanup);
+    List<Boolean> interruptStateDuringHandler = new ArrayList<>();
+    assertThat(
+            escalatePairAndAssertInterrupted(
+                UnhandledSource.UNDELIVERED_CANCELLATION_CLEANUP_FAILURE,
+                primary2,
+                secondaryIe,
+                interruptStateDuringHandler))
+        .containsExactly(primary2);
+    assertThat(primary2.getSuppressed()).asList().containsExactly(secIeCleanup);
+    assertThat(interruptStateDuringHandler).containsExactly(false);
+
+    // 3. Stage 3 absorbed IE (with suppressed + wrapper-suppressed) + Stage 4 non-IE: preserves
+    // exact escalation order [ieSup, wrapSup, secondary3] with interrupt restored strictly after.
+    InterruptedException primaryIe = new InterruptedException("stage3-ie");
+    IllegalArgumentException ieSup = new IllegalArgumentException("ie-sup");
+    primaryIe.addSuppressed(ieSup);
+    FailedTaskException wrappedPrimaryIe = new FailedTaskException(primaryIe);
+    IOException wrapSup = new IOException("wrap-sup");
+    wrappedPrimaryIe.addSuppressed(wrapSup);
+    IllegalStateException secondary3 = new IllegalStateException("stage4-boom");
+    interruptStateDuringHandler.clear();
+    assertThat(
+            escalatePairAndAssertInterrupted(
+                UnhandledSource.UNHANDLED_CONTINUATION_SLICE_FAILURE,
+                wrappedPrimaryIe,
+                secondary3,
+                interruptStateDuringHandler))
+        .containsExactly(ieSup, wrapSup, secondary3)
+        .inOrder();
+    assertThat(interruptStateDuringHandler).containsExactly(false, false, false);
+
+    // 4. Cross-argument identity deduplication through wrapper stripping and absorbed-IE draining.
+    IOException shared = new IOException("shared");
+    assertThat(
+            escalatePair(
+                UnhandledSource.UNDELIVERED_CANCELLATION_CLEANUP_FAILURE,
+                new FailedTaskException(shared),
+                shared,
+                null))
+        .containsExactly(shared);
+
+    InterruptedException ieWithShared = new InterruptedException("ie-with-shared");
+    ieWithShared.addSuppressed(shared);
+    assertThat(
+            escalatePairAndAssertInterrupted(
+                UnhandledSource.UNDELIVERED_CANCELLATION_CLEANUP_FAILURE,
+                ieWithShared,
+                shared,
+                null))
+        .containsExactly(shared);
+
+    // 4b. Absorbed-IE primary paired with distinct absorbed-IE secondary (wrapped & carrying
+    // suppressed cleanup): absorbs both IEs and escalates their cleanups in order with delayed
+    // interrupt restoration.
+    InterruptedException dualIe1 = new InterruptedException("dual-ie-1");
+    IOException dualIe1Sup = new IOException("dual-ie-1-sup");
+    dualIe1.addSuppressed(dualIe1Sup);
+    InterruptedException dualIe2 = new InterruptedException("dual-ie-2");
+    IllegalStateException dualIe2Sup = new IllegalStateException("dual-ie-2-sup");
+    dualIe2.addSuppressed(dualIe2Sup);
+    interruptStateDuringHandler.clear();
+    assertThat(
+            escalatePairAndAssertInterrupted(
+                UnhandledSource.UNHANDLED_CONTINUATION_SLICE_FAILURE,
+                dualIe1,
+                new FailedTaskException(dualIe2),
+                interruptStateDuringHandler))
+        .containsExactly(dualIe1Sup, dualIe2Sup)
+        .inOrder();
+    assertThat(interruptStateDuringHandler).containsExactly(false, false);
+
+    // 4c. Absorbed-IE primary paired with wrapped secondary carrying both a non-IE cleanup and a
+    // nested InterruptedException: escalates shared root once with non-IE cleanup attached and
+    // nested IE absorbed (never attached).
+    IOException sharedRoot = new IOException("shared-root");
+    InterruptedException iePrimaryForShared = new InterruptedException("ie-primary-shared");
+    iePrimaryForShared.addSuppressed(sharedRoot);
+    FailedTaskException wrappedSharedSec = new FailedTaskException(sharedRoot);
+    IllegalArgumentException extraCleanup = new IllegalArgumentException("extra-cleanup");
+    wrappedSharedSec.addSuppressed(extraCleanup);
+    wrappedSharedSec.addSuppressed(new InterruptedException("nested-sec-ie"));
+    interruptStateDuringHandler.clear();
+    assertThat(
+            escalatePairAndAssertInterrupted(
+                UnhandledSource.UNHANDLED_CONTINUATION_SLICE_FAILURE,
+                iePrimaryForShared,
+                wrappedSharedSec,
+                interruptStateDuringHandler))
+        .containsExactly(sharedRoot);
+    assertThat(sharedRoot.getSuppressed()).asList().containsExactly(extraCleanup);
+    assertThat(interruptStateDuringHandler).containsExactly(false);
+
+    // 5. Passive hook isolation on the dual-failure slow path: a throwing handler that clears
+    // Thread.interrupted() is contained per survivor so later survivors still run and both
+    // absorbed-IE and pre-existing interrupts are preserved after return.
+    InterruptedException isolatedIe = new InterruptedException("dual-isolated-ie");
+    IOException isolatedSup1 = new IOException("dual-isolated-sup1");
+    isolatedIe.addSuppressed(isolatedSup1);
+    IllegalStateException isolatedSup2 = new IllegalStateException("dual-isolated-sup2");
+    List<UnhandledSource> isolatedSources = new ArrayList<>();
+    List<Throwable> isolatedCauses = new ArrayList<>();
+    List<Boolean> isolatedSawInterrupted = new ArrayList<>();
+    try {
+      Exceptions.escalateUnwindingFailures(
+          (source, cause) -> {
+            isolatedSources.add(source);
+            isolatedCauses.add(cause);
+            isolatedSawInterrupted.add(Thread.currentThread().isInterrupted());
+            throw new IllegalStateException("hostile-dual-handler");
+          },
+          UnhandledSource.UNHANDLED_CONTINUATION_SLICE_FAILURE,
+          isolatedIe,
+          isolatedSup2);
+      assertThat(Thread.currentThread().isInterrupted()).isTrue();
+    } finally {
+      var _ = Thread.interrupted();
+    }
+    assertThat(isolatedSources)
+        .containsExactly(
+            UnhandledSource.UNHANDLED_CONTINUATION_SLICE_FAILURE,
+            UnhandledSource.UNHANDLED_CONTINUATION_SLICE_FAILURE);
+    assertThat(isolatedCauses).containsExactly(isolatedSup1, isolatedSup2).inOrder();
+    assertThat(isolatedSawInterrupted).containsExactly(false, false);
+
+    IOException preIntPrimary = new IOException("dual-preint-primary");
+    IllegalStateException preIntSecondary = new IllegalStateException("dual-preint-secondary");
+    List<UnhandledSource> preIntSources = new ArrayList<>();
+    List<Throwable> preIntCauses = new ArrayList<>();
+    Thread.currentThread().interrupt();
+    try {
+      Exceptions.escalateUnwindingFailures(
+          (source, cause) -> {
+            preIntSources.add(source);
+            preIntCauses.add(cause);
+            var _ = Thread.interrupted();
+            throw new IllegalStateException("hostile-preint-dual-handler");
+          },
+          UnhandledSource.COMPANION_ATTACHMENT_CLOSE_FAILURE,
+          preIntPrimary,
+          preIntSecondary);
+      assertThat(Thread.currentThread().isInterrupted()).isTrue();
+    } finally {
+      var _ = Thread.interrupted();
+    }
+    assertThat(preIntSources).containsExactly(UnhandledSource.COMPANION_ATTACHMENT_CLOSE_FAILURE);
+    assertThat(preIntCauses).containsExactly(preIntPrimary);
+    assertThat(preIntPrimary.getSuppressed()).asList().containsExactly(preIntSecondary);
   }
 }
