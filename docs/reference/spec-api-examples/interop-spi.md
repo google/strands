@@ -14,11 +14,12 @@
 
 `StrandsInterop.tryCaptureOpenScopeHandle()` conditionally captures the current
 *Open* Scope and a construction-time **Logical Context Snapshot** (returning
-`Optional.empty()` when out-of-Scope or *Shutting Down*), allowing external
-adapters to submit work into that Scope from any thread:
+`Optional.empty()` when called on an `External-Thread` or inside a *Shutting
+Down* Scope), allowing external adapters to submit work into that Scope from
+any thread:
 
 ```java
-// Out-of-Scope capture returns Optional.empty() cleanly:
+// External-Thread capture returns Optional.empty() cleanly:
 assert StrandsInterop.tryCaptureOpenScopeHandle().isEmpty();
 
 AtomicReference<StrandsInterop.ScopeHandle> capturedRef = new AtomicReference<>();
@@ -39,11 +40,11 @@ Strands.concurrent(() -> {
   String bridgedResult = Strands.toStrand(deliveredFromExternal).await();
   assert "bridged-child-result".equals(bridgedResult);
 
-  // 2. Raw Continuation Slice (Outcome-Less Managed Execution):
+  // 2. Raw Continuation Slice (Scope-owned Managed Execution without a Strand):
   //    Runs on a Scope-owned VT with the captured Scope as current Scope, emitting
-  //    no [ENV-OBS-1] events; any non-absorbed throw (everything except bare
-  //    InterruptedException absorbed during Scope Shutdown) escalates as
-  //    UNHANDLED_CONTINUATION_SLICE_FAILURE.
+  //    no [ENV-OBS-1] events; any non-absorbed throw (excluding stage-3
+  //    Absorbable Cancellation Signifiers during Scope Shutdown per
+  //    [CORE-FAIL-4] #2) escalates as UNHANDLED_CONTINUATION_SLICE_FAILURE.
   boolean dispatched = scopeHandle.tryDispatch(() -> {
     assert Strands.inScope(); // Executes inside the captured Scope.
     resumeContinuation();
@@ -107,9 +108,10 @@ Strands.scope(() -> {
 
 `StrandsInterop.findCurrentExecutionTreeHandle()` returns a handle from **any**
 current Scope (even an inner *Shutting Down* Child Scope whose enclosing
-Execution Tree is still *Active*, returning `Optional.empty()` out-of-Scope) and
-captures **no** Logical Context Snapshot (each `tryRunIndependentTopLevelScope`
-captures the submitting thread's Logical Context at submission time):
+Execution Tree is still *Active*, returning `Optional.empty()` on an
+`External-Thread`) and captures **no** Logical Context Snapshot (each
+`tryRunIndependentTopLevelScope` captures the submitting thread's Logical
+Context at submission time):
 
 ```java
 AtomicReference<StrandsFuture<String>> backgroundRef = new AtomicReference<>();
@@ -120,7 +122,7 @@ StrandsFuture<String> mainFuture = Strands.concurrent(() -> {
       StrandsInterop.findCurrentExecutionTreeHandle().orElseThrow();
   treeRef.set(treeHandle);
 
-  // Pure O(1) lookup of the current tree's resolved Environment (empty out-of-Scope):
+  // Pure O(1) lookup of the current tree's resolved Environment (empty on External-Thread):
   Environment activeEnv = StrandsInterop.findCurrentEnvironment().orElseThrow();
 
   // Open an Independent Top-Level Scope sharing this Execution Tree's permit:
@@ -149,7 +151,10 @@ assert !treeRef.get().tryExecuteOnTaskScheduler(() -> {});
 
 A companion runtime sharing an Execution Tree can conditionally enqueue
 non-retaining synchronous unscoped turns onto the tree's Single-Execution Permit
-via `tryExecuteOnTaskScheduler`:
+via `tryExecuteOnTaskScheduler` (synchronously rejecting with
+`IllegalStateException` under an unsafe parallel deployment override before
+checking *Terminated* refusal, and escalating any unexpected escaping throw as
+`UNHANDLED_CALLBACK_TURN_FAILURE`):
 
 ```java
 Strands.concurrent(() -> {
@@ -175,7 +180,7 @@ Strands.concurrent(() -> {
 ## 3. Tree-Owned Companion Attachments (`[INTEROP-SPI-ATTACH-1]`)
 
 A tree-owned `Attachment` (`extends AutoCloseable`) is created once per
-Execution Tree and closed at most once when the tree enters *Terminated* (after
+Execution Tree and closed once when the tree enters *Terminated* (after
 all Top-Level Scopes finish):
 
 ```java
@@ -206,13 +211,14 @@ Strands.concurrent(envWithAttachment, () -> {
 }).get();
 
 // All Top-Level Scopes terminated -> Execution Tree closed Attachment exactly once
-// (any exception thrown by Attachment.close() escalates as COMPANION_ATTACHMENT_CLOSE_FAILURE):
+// (any exception thrown by Attachment.close() during teardown escalates as
+// COMPANION_ATTACHMENT_CLOSE_FAILURE):
 assert observed.get().closed.get();
 // Outside any current Scope, currentAttachment() throws IllegalStateException:
 assertThrows(IllegalStateException.class, StrandsInterop::currentAttachment);
 
-// Mode 2 (process-wide default attachment factory for newly started trees;
-// unconditionally shadowed by Mode 1 withAttachmentFactory):
+// Process-wide default attachment factory for newly started trees
+// (unconditionally shadowed by Environment-configured withAttachmentFactory):
 StrandsInterop.registerDefaultAttachmentFactory("companion-framework", CompanionState::new);
 // Registering or clearing a distinct non-null, non-blank frameworkId while claimed
 // throws IllegalStateException (null -> NPE, blank -> IAE);
@@ -222,15 +228,15 @@ StrandsInterop.registerDefaultAttachmentFactory("companion-framework", null);
 
 ---
 
-## 4. Pure Out-of-Scope Ambient Execution Tree Discovery (`[INTEROP-SPI-DISCOVERY-1]`)
+## 4. Pure External-Thread Ambient Execution Tree Discovery (`[INTEROP-SPI-DISCOVERY-1]`)
 
 Host server frameworks expose their request Execution Tree read-only by
 overriding `protected Environment.findAmbientExecutionTree()` (cross-package
 delegating wrappers forward via `StrandsInterop.ambientExecutionTree(delegate)`).
 Portable adapters check `StrandsInterop.findCurrentExecutionTreeHandle()` first
-and fall back to `StrandsInterop.ambientExecutionTree([Environment])` only
-out-of-Scope (which enforces `!Strands.inScope()`), owning their own fallback or
-cancellation policy:
+and fall back to `StrandsInterop.ambientExecutionTree([Environment])` only on
+an `External-Thread` (which enforces `!Strands.inScope()`), owning their own
+fallback or cancellation policy:
 
 ```java
 // Provider side (inside a custom server Environment subclass):
@@ -251,23 +257,26 @@ static <T extends @Nullable Object> StrandsFuture<T> submitAdaptive(
               : StrandsInterop.ambientExecutionTree());
 
   if (targetTree.isEmpty()) {
-    // Out-of-Scope with no ambient tree -> caller chooses standalone Execution Tree:
+    // External-Thread with no ambient tree -> caller chooses standalone Execution Tree:
     return explicitEnv != null
         ? Strands.concurrent(explicitEnv, work)
         : Strands.concurrent(work);
   }
-  // In-Scope or ambient tree exists -> join if Active, or choose policy on refusal:
+  // Strands-Thread or ambient tree exists -> join if Active, or choose policy on refusal:
   return targetTree.get()
       .tryRunIndependentTopLevelScope(work)
-      .orElseGet(StrandsInteropExamples::alreadyCancelledFuture);
+      .orElseGet(StrandsFuture::immediateCancelled);
 }
 
-// Calling ambientExecutionTree() while already in-Scope is rejected immediately
-// (before [ENV-DEFAULT-2] resolution):
-Strands.concurrent(() -> {
-  assertThrows(IllegalStateException.class, StrandsInterop::ambientExecutionTree);
-  return StrandsInterop.findCurrentExecutionTreeHandle().orElseThrow();
-}).get();
+// Calling ambientExecutionTree() on a Strands-Thread is rejected immediately
+// (before [ENV-DEFAULT-2] resolution; pass an explicit Environment to concurrent()
+// so tree launch itself does not resolve [ENV-DEFAULT-2] first):
+Strands.concurrent(
+    new Environment() {},
+    () -> {
+      assertThrows(IllegalStateException.class, StrandsInterop::ambientExecutionTree);
+      return StrandsInterop.findCurrentExecutionTreeHandle().orElseThrow();
+    }).get();
 ```
 
 ---
@@ -275,11 +284,11 @@ Strands.concurrent(() -> {
 ## Behaviors Intentionally Not Illustrated With Code
 
 The following normative rules in [`spec/interop-spi.md`](../spec/interop-spi.md) are concurrency-race
-or carrier-thread-hygiene invariants and are intentionally verified via
+or thread-interrupt-isolation invariants and are intentionally verified via
 conformance tests rather than inline user-facing code snippets:
 
-* **`[INTEROP-SPI-PAIRED-1]` Concurrent termination discard race & carrier
-  interrupt hygiene:** Atomically discarding already-enqueued Permit-Sharing
+* **`[INTEROP-SPI-PAIRED-1]` Concurrent termination discard race & turn-thread
+  interrupt isolation:** Atomically discarding already-enqueued Permit-Sharing
   Callback Turns if the Execution Tree enters *Terminated* before they acquire
-  the Single-Execution Permit, and scrubbing carrier-thread interrupt status
-  between turns and before releasing the carrier thread.
+  the Single-Execution Permit, and scrubbing executing-thread interrupt status
+  between turns and carrier interrupt status on release.

@@ -31,7 +31,7 @@ Strands.concurrent(customEnv, () -> {
   return Strands.toStrand(nested).await();
 }).get();
 
-// 3. Out-of-Scope call with no explicit Environment resolves the process-wide Default:
+// 3. External-Thread call with no explicit Environment resolves the process-wide Default:
 StrandsFuture<String> defaultTree = Strands.concurrent(() -> "uses-default-env");
 
 // 4. Single-Base Policy Overlay (replaces selected knobs while forwarding the
@@ -139,7 +139,7 @@ try {
 ### `[ENV-CTX-1]` #1–#2 Failure & Discard Semantics
 
 ```java
-// 1. Capture throws synchronously -> launch is rejected without mutating Scope state:
+// 1. Capture throws synchronously -> launch is rejected without mutating Scope or Execution Tree state:
 Environment failingCapture = new Environment() {
   @Override
   public Optional<ContextPropagationOperator> contextPropagationOperator() {
@@ -148,7 +148,7 @@ Environment failingCapture = new Environment() {
 };
 assertThrows(IllegalStateException.class, () -> Strands.concurrent(failingCapture, () -> "x"));
 
-// 2. Install throws on target VT -> fails the Strand identically to line-1 body throw.
+// 2. Install, restore, and discard are non-throwing per IA-SPI-2.
 //    If pre-cancelled before its first permit turn, Install is skipped and
 //    ContextPropagationOperator.discard(wrapped) runs to release capture-time refs:
 ContextPropagationOperator refCountedPropagator = new ContextPropagationOperator() {
@@ -161,14 +161,17 @@ ContextPropagationOperator refCountedPropagator = new ContextPropagationOperator
   @Override
   public ContextPropagationOperator captureCurrent() {
     // Reference-counted operators must override captureCurrent() to snapshot once
-    // without retaining a per-execution ref count (see api-design.md §9.2):
+    // without retaining a per-execution ref count (see api-design.md Section 8.2):
     SpanContext snapshot = currentSpanContext();
     return runnable -> wrapWithSpanContext(snapshot, runnable);
   }
 
   @Override
   public void discard(Runnable wrapped) {
-    // Runs at most once on unexecuted direct apply() wrappers (never on captureCurrent snapshots):
+    // Runs once on unexecuted direct apply() wrappers (pre-cancelled,
+    // post-capture synchronous launch failure/rejection excluding mid-tree
+    // [ENV-SCHED-1] Backing Executor rejections, or post-capture conditional
+    // refusal; never on captureCurrent() snapshot wrappers):
     if (wrapped instanceof RefCountedRunnable ref) {
       ref.releaseWithoutRunning();
     }
@@ -227,37 +230,39 @@ are isolated (**Passive Hook Isolation**, `[ENV-HOOK-1]`) and never disrupt
 execution or trigger `[ENV-ERR-1]`:
 
 ```java
-AtomicInteger scopesCreated = new AtomicInteger();
+AtomicInteger scopesOpened = new AtomicInteger();
 AtomicInteger scopesCompleted = new AtomicInteger();
-AtomicInteger strandsCreated = new AtomicInteger();
 AtomicInteger strandsStarted = new AtomicInteger();
 AtomicInteger strandsCompleted = new AtomicInteger();
+AtomicInteger strandsNeverStarted = new AtomicInteger();
 AtomicInteger timedSamples = new AtomicInteger();
 
 EventListener listener = new EventListener() {
-  @Override public void scopeCreate() { scopesCreated.incrementAndGet(); }
+  @Override public void scopeOpen(long delayNanos) { scopesOpened.incrementAndGet(); }
   @Override public void scopeClose(long runtimeNanos) { scopesCompleted.incrementAndGet(); }
-
-  @Override
-  public void strandCreate() {
-    // Fires for EVERY Strand - including Immediate-Terminal Strands.
-    strandsCreated.incrementAndGet();
-  }
+  @Override public void scopeShortCircuited() { scopesCompleted.incrementAndGet(); }
 
   @Override
   public void strandStart(long delayNanos) {
-    // Fires when an Active Strand enters RUNNING (omitted on Immediate-Terminal Strands
-    // and READY Strands stopped before RUNNING).
+    // Path 1: fires when an Active Strand enters RUNNING.
     strandsStarted.incrementAndGet();
   }
 
   @Override
   public void strandComplete(long runtimeNanos, Strand.State state) {
-    // Fires for EVERY Strand on reaching Terminal (after CANCELLING finishes).
+    // Path 1: fires when a started Strand reaches Terminal (after CANCELLING finishes).
     strandsCompleted.incrementAndGet();
     if (runtimeNanos != EventListener.UNTIMED_NANOS) {
       timedSamples.incrementAndGet();
     }
+  }
+
+  @Override
+  public void strandCompletedWithoutStarting(Strand.State state) {
+    // Path 2: single terminal event (terminal state for a READY Strand stopped
+    // before entering RUNNING or an Immediate-Terminal Strand).
+    strandsNeverStarted.incrementAndGet();
+    strandsCompleted.incrementAndGet();
   }
 };
 
@@ -269,30 +274,36 @@ Environment observedEnv = new Environment() {
 };
 
 Strands.concurrent(observedEnv, () -> {
-  // Active Strand: emits strandCreate, strandStart(>= 0), strandComplete(>= 0, SUCCEEDED).
-  // Its implicit Child Scope does NOT emit separate scopeCreate/scopeClose events.
+  // Active Strand (Path 1): emits strandStart(>= 0), strandComplete(>= 0, SUCCEEDED).
+  // Its implicit Child Scope does NOT emit separate scopeOpen/scopeClose events.
   Strands.async(() -> "active").await();
 
-  // Explicit lexical Child Scope emits scopeCreate, scopeOpen(UNTIMED_NANOS), scopeClose(>= 0):
+  // Explicit lexical Child Scope (Path 1) emits scopeOpen(UNTIMED_NANOS), scopeClose(>= 0):
   Strands.scope(() -> "explicit-child");
 
-  // Optional Immediate-Terminal fast path: when taken for an already-completed
-  // future, emits strandCreate + strandComplete(UNTIMED_NANOS, SUCCEEDED) with
-  // NO strandStart Active Entry milestone.
+  // Optional Immediate-Terminal fast path (Path 2): when taken for an already-completed
+  // future, emits a single strandCompletedWithoutStarting(SUCCEEDED) event.
   Strands.toStrand(CompletableFuture.completedFuture("fast")).await();
   return null;
 }).get();
 
-assert scopesCreated.get() == 2 && scopesCompleted.get() == 2; // Top-Level + explicit Child
-assert strandsCreated.get() == 2 && strandsCompleted.get() == 2;
-// Under the optional Immediate-Terminal fast path, only the Active Strand recorded runtime:
-assert strandsStarted.get() == 1 && timedSamples.get() == 1;
+assert scopesOpened.get() == 2 && scopesCompleted.get() == 2; // Top-Level + explicit Child
+assert strandsCompleted.get() == 2;
+// Under the optional Immediate-Terminal fast path, only the Active Strand entered RUNNING:
+assert strandsStarted.get() == 1 && strandsNeverStarted.get() == 1 && timedSamples.get() == 1;
 
-// Passive Hook Isolation ([ENV-HOOK-1]): exceptions thrown by an EventListener are
-// isolated without failing execution or invoking [ENV-ERR-1]:
+// Fail-Loud Configuration Accessors ([ENV-HOOK-1]): throwing or returning null from
+// an Environment configuration accessor rejects tree launch synchronously:
+Environment brokenAccessorEnv = new Environment() {
+  @Override public EventListener eventListener() { throw new IllegalStateException("bad-config"); }
+};
+assertThrows(IllegalStateException.class, () -> Strands.concurrent(brokenAccessorEnv, () -> "x"));
+
+// Passive Hook Isolation ([ENV-HOOK-1]): exceptions thrown by runtime EventListener
+// callbacks are isolated without failing execution or invoking [ENV-ERR-1]:
 Environment throwingListenerEnv = Environment.configureOverlay()
     .eventListener(new EventListener() {
-      @Override public void strandCreate() { throw new RuntimeException("observer-bug"); }
+      @Override public void strandStart(long delayNanos) { throw new RuntimeException("observer-bug"); }
     })
     .overlay(Environment.defaultEnvironment());
 String unaffected =
@@ -330,18 +341,16 @@ Strands.concurrent(monitoredEnv, () -> {
 
   // 2. UNDELIVERED_CANCELLATION_CLEANUP_FAILURE: Undelivered Cancel and Discard cleanup throw
   Strands.scope(() -> {
-    CountDownLatch started = new CountDownLatch(1);
     Strands.async(() -> {
       try {
-        started.countDown();
-        new CountDownLatch(1).await(); // Suspend until Scope exit cancels this Strand.
+        awaitBackendStream(); // Suspends until Scope exit cancels this Strand.
         return null;
       } finally {
-        throw new IllegalStateException("cleanup-crash");
+        cleanupAndThrowBug(); // Throws IllegalStateException("cleanup-crash") during unwinding.
       }
     }).onScopeExitCancelAndDiscard();
-    // Suspend so the child Strand acquires the permit and enters its try-block before exit:
-    started.await();
+    // Suspends on unrelated I/O; assume the child Strand enters its try-block before exit:
+    doBlockingServiceCall();
     return "scope-still-returns-normally";
   });
 
@@ -351,25 +360,19 @@ Strands.concurrent(monitoredEnv, () -> {
 // escalations contains:
 // 1. (UNDELIVERED_STRAND_OUTCOME, UndeliveredStrandOutcomeException)
 // 2. (UNDELIVERED_CANCELLATION_CLEANUP_FAILURE, IllegalStateException("cleanup-crash"))
-// (COMPANION_ATTACHMENT_CLOSE_FAILURE and UNHANDLED_CONTINUATION_SLICE_FAILURE
-//  fire from StrandsInterop companion attachments and raw continuation slices)
+// (COMPANION_ATTACHMENT_CLOSE_FAILURE, UNHANDLED_CONTINUATION_SLICE_FAILURE, and
+//  UNHANDLED_CALLBACK_TURN_FAILURE fire from StrandsInterop hooks and turns)
 ```
 
 ---
 
 ## Behaviors Intentionally Not Illustrated With Code
 
-The following normative rules in [`spec/environment.md`](../spec/environment.md) depend on JVM-global
-initialization state or thread-scheduling invariants and are intentionally
-verified via conformance tests rather than inline user-facing code snippets:
+The following normative rule in [`spec/environment.md`](../spec/environment.md)
+depends on JVM-global initialization state and is intentionally verified via
+conformance tests rather than inline user-facing code snippets:
 
-* **`[ENV-DEFAULT-2]` Retained first-resolution failure caching & re-entrancy
-  rejection:** Retaining the cause of any failed first-resolution step and
-  throwing a fresh `IllegalStateException` wrapping it across subsequent
-  `Environment.defaultEnvironment()` calls, and rejecting re-entrant
-  `defaultEnvironment()` calls from inside provider discovery or instantiation.
-* **`[ENV-HOOK-1]` / `[ENV-SCHED-1]` Hook non-blocking & non-reentrancy
-  mandate:** Requiring `Environment` hooks (`[ENV-HOOK-1]`) and custom backing
-  `Executor` implementations (`[ENV-SCHED-1]`) not to block carrier threads or
-  reach a Suspension Point, re-enter Strands, or run tasks inline on the
-  submitting thread (flagged in the `Runnable::run` anti-pattern comment above).
+* **`[ENV-DEFAULT-2]` Retained first-resolution failure caching:** Retaining the
+  cause of any failed first-resolution step and throwing a fresh
+  `IllegalStateException` wrapping it on both the initial failing attempt and
+  subsequent `Environment.defaultEnvironment()` calls.

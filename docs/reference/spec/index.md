@@ -23,31 +23,19 @@ and conformance tests.
 and RxJava 3 interoperability — will be added to this index as those adapters
 graduate.)*
 
-## Companion API Examples *(Non-Normative)*
-
-Illustrative Java API examples anchored to the `[ID]` invariants above live in
-[`spec-api-examples/`](../spec-api-examples/index.md) (specs in this directory
-remain the sole normative authority):
-
-* [**Core API Examples**](../spec-api-examples/core.md) (`[CORE-*]`)
-* [**Environment, Context & Observability Examples**](../spec-api-examples/environment.md)
-  (`[ENV-*]`)
-* [**Cross-Runtime Interop SPI Examples**](../spec-api-examples/interop-spi.md)
-  (`[INTEROP-SPI-*]`)
-* [**Streaming & Gatherers Examples**](../spec-api-examples/streams.md)
-  (`[STREAM-*]`)
-* [**Multi-Strand Composition Examples**](../spec-api-examples/composition.md)
-  (`[COMP-*]`)
-* [**Testing Harness Examples**](../spec-api-examples/testing.md)
-  (`[TEST-RULE-*]`)
-
 ## Related Documentation
 
+* [**Integration Assumptions & Non-Goals**](../integration-assumptions.md):
+  External JDK/platform preconditions (`IA-EXT-*`), SPI enforcement vs.
+  non-defense boundaries (`IA-SPI-*`), and policy postures. *(Before
+  implementing or writing tests for any `[ID]` clause citing `IA-*`, check that
+  `IA-*` entry's Expected Behavior and Key Scope Boundaries under §1's Default
+  Scope Rule so you do not add Posture 3 defenses or synthetic tests for
+  assumed preconditions.)*
 * [**API Design & Java Surface Binding**](../api-design.md): How the semantic
   constructs in `spec/*.md` map onto Java types and method signatures.
-* **Design Decisions & Kotlin Divergences** (`design-decisions.md`, *planned*)
-* **Implementation Architecture** (`architecture.md`, *planned*)
-* [**Reference Hub**](../index.md): Overview of all Strands reference
-  documents.
-* **User Guide** (`docs/index.md`): Task-oriented guides and idioms for writing
-  concurrent code with Strands.
+* [**Companion API Examples *(Non-Normative)***](../spec-api-examples/index.md):
+  Illustrative Java examples anchored to the `[ID]` invariants above (specs in
+  this directory remain the sole normative authority).
+* [**Reference Hub**](../index.md): Overview of all Strands reference documents
+  (including planned design-decision and architecture docs).

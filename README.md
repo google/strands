@@ -64,6 +64,9 @@ See [docs/reference/](docs/reference/index.md) for the technical reference:
 -   [**Specifications**](docs/reference/spec/index.md): Normative semantic
     contracts and invariants (`[CORE-*]`, `[COMP-*]`, `[ENV-*]`,
     `[INTEROP-SPI-*]`, `[STREAM-*]`, `[TEST-RULE-*]`).
+-   [**Integration Assumptions & Non-Goals**](docs/reference/integration-assumptions.md):
+    External JDK/platform preconditions (`IA-EXT-*`), SPI boundaries
+    (`IA-SPI-*`), and policy postures.
 -   [**API Design**](docs/reference/api-design.md): Java surface bindings and
     signatures.
 -   [**Spec API Examples**](docs/reference/spec-api-examples/index.md):

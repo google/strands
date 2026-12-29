@@ -7,7 +7,9 @@ This document is the normative semantic specification (`[COMP-*]`) for
 **Completion-Order Streams** in the
 [Streaming & Gatherers Specification](streams.md) (`[STREAM-ORDER-1]`).
 Concrete Java signatures are documented in [`api-design.md`](../api-design.md),
-illustrative non-normative Java examples in
+integration assumptions and non-goals in
+[`integration-assumptions.md`](../integration-assumptions.md), illustrative
+non-normative Java examples in
 [`spec-api-examples/composition.md`](../spec-api-examples/composition.md),
 internal runtime mechanics in `architecture.md`, and companion specifications in
 the [Specification Index](index.md).
@@ -22,6 +24,13 @@ the [Specification Index](index.md).
 | **Candidate Strand** | An input **Strand** supplied to a **Composition** satisfying `[CORE-SCOPE-1]` downward **Outcome Access** visibility in the Composition's Owning Scope (`[COMP-RULES-1.1]`). |
 | **Composition Mode** | The aggregation policy governing how candidate **Outcomes** decide the derived Strand: **Conjunctive** (All-Successful, `[COMP-ALL-1]`), **Disjunctive** (First-Successful, `[COMP-FIRST-1]`), or **Settlement** (All-Completed, `[COMP-SETTLE-1]`). |
 
+Calling contexts and guarantee tags ([`core.md`](core.md) §1.4) for Composition
+operations:
+
+* **Composition Instantiation (`[COMP-RULES-1.1]`)**: **`Strands-Thread`** ·
+  **`Interrupt-Tolerant`** *(operations on the returned derived **Strand** obey
+  [`core.md`](core.md) §1.3–§1.4)*.
+
 ---
 
 ## 2. General Composition Rules (`[COMP-RULES-*]`)
@@ -33,40 +42,37 @@ All **Composition Modes** (`[COMP-ALL-1]`, `[COMP-FIRST-1]`,
 
 #### `[COMP-RULES-1.1]` Layering, Execution Envelope, Validation, Retention & Strict Delivery
 
-* **Semantic Layering Over Completion-Order Stream**: Candidate completion
-  observation, `[CORE-EXEC-3]` #4 happens-before visibility, FIFO
-  completion-notification ordering, and deterministic **input-order**
-  tie-breaking for candidates already **Terminal** at instantiation layer
-  semantically on **Completion-Order Stream** (`[STREAM-ORDER-1]`).
+* **Semantic Layering Over Completion-Order Stream**: Candidate completion-order
+  observation, `[CORE-EXEC-3]` #4 happens-before visibility, and deterministic
+  **input-order** tie-breaking for candidates already **Terminal** at
+  instantiation layer semantically on **Completion-Order Stream**
+  (`[STREAM-ORDER-1]`).
 * **Ordinary Strand, Specialized-State Reservation & Pure-Coordination
   Lifecycle (`[CORE-STRAND-1]`)**: The composed result is an ordinary **Strand**
   without restricting other callers from accessing or controlling Candidate
   Strands. All candidate **Failed** Outcomes (general or specialized) are
   treated as candidate failures and never place the composed Strand in a
-  specialized stop state (*Cancelled*, *Timed Out*, *Scope Shutdown* are
-  reserved strictly for Strands-initiated early termination of the composed
-  Strand itself).
+  specialized stop state (`[CORE-STRAND-1]`).
   * *Immediate-Terminal Fast Path*: When already decidable solely from
     candidates already **Terminal** at instantiation evaluated in
     `[STREAM-ORDER-1]` input order, instantiation **may** return an
     **Immediate-Terminal** Strand (`[CORE-STRAND-1]`), synchronously executing
     all pre-terminal decision actions below **before** returning.
   * *Active Pure-Coordination Lifecycle*: Otherwise, instantiation returns an
-    **Active** pure-coordination Strand (`[CORE-STRAND-1]`, starting directly in
-    *Running* or in *Schedulable*) with no user body, no **Logical Context**
-    capture/installation (`[ENV-CTX-1]`), and no implicit Child Scope; when
-    starting directly in *Running*, it commits **Terminal** synchronously on the
-    deciding completion or before the winning Early-Termination Initiation
-    returns.
-* **Eager Validation, Non-Blocking Instantiation & Launch-Failure Rollback**:
-  Instantiation is non-blocking (never suspending and preserving without
-  checking or clearing any caller interrupted condition), enforces
-  `[STREAM-ORDER-1]` #1 eager candidate validation and snapshotting in the
-  current *Open* **Owning Scope** ([`core.md`](core.md) §1.4), and accepts empty
-  candidate sequences by default (succeeding with an empty immutable sequence;
-  overridden by `[COMP-FIRST-1]`). Any synchronous instantiation or launch
-  failure rolls back with zero observable side effects ([`core.md`](core.md)
-  §1.4, `[ENV-OBS-1]`).
+    **Active** pure-coordination Strand (`[CORE-STRAND-1]`, `[ENV-CTX-1]`),
+    whose natural deciding completion (**Outcome Claim** through committing
+    **Terminal** per `[CORE-STRAND-1]`) executes under the Single-Execution
+    Permit (`[CORE-EXEC-1]`, `[CORE-FAIL-4]` #1) and whose direct
+    early-termination finalization commits **Terminal** synchronously or
+    asynchronously per `[CORE-STRAND-1]`.
+* **Eager Validation & Instantiation (`Strands-Thread` · `Interrupt-Tolerant`
+  per [`core.md`](core.md) §1.4)**: Instantiation enforces `[STREAM-ORDER-1]` #1
+  eager candidate validation and snapshotting in the current *Open* **Owning
+  Scope** before mutating state ([`core.md`](core.md) §1.4; mid-tree **Backing
+  Executor** rejections follow `[ENV-SCHED-1]`). Multi-element modes
+  (`[COMP-ALL-1]`, `[COMP-SETTLE-1]`) accept empty candidate sequences
+  (succeeding with an empty immutable sequence), whereas `[COMP-FIRST-1]`
+  rejects empty candidate sequences.
 * **Repeatable Sequence Outputs (`[CORE-STRAND-1]`)**: Any multi-element
   Composition mode (`[COMP-ALL-1]`, `[COMP-SETTLE-1]`) resolves to an
   **immutable, repeatable** ordered sequence in **input order** (preserving
@@ -77,22 +83,21 @@ All **Composition Modes** (`[COMP-ALL-1]`, `[COMP-FIRST-1]`,
   **Scope-Exit Policy**, or **Outcome Delivered** status prior to deciding or
   early termination (`[COMP-RULES-1.2]`). Claiming a Composition decision and
   winning `[CORE-STRAND-1]` Early-Termination Initiation are mutually exclusive.
-  Across all paths (Active — whether starting in *Running* or *Schedulable* —
-  and Immediate-Terminal), every pre-terminal side effect must complete
-  **before** committing visible **Terminal** state (`[CORE-EXEC-3]` #4): on
-  decided paths, `[COMP-FIRST-1]` deferred suppression, marking incorporated
-  candidates **Delivered** (`[CORE-SCOPE-4]` — all candidates on full-collection
-  decision, or only the single deciding candidate on short-circuit decision;
-  never if early-terminated before deciding), and short-circuit non-joining
-  **Cancel** forwarding (`[COMP-RULES-1.2]`); on early-termination paths, the
-  winning Early-Termination Initiation's synchronous non-joining **Cancel**
-  forwarding to all applicable snapshotted candidates (`[COMP-RULES-1.2]`); and
-  on all paths, **Bounded Runtime Retention** (`[CORE-SCOPE-2]` —
-  detaching/unregistering completion listeners from still-**Non-Terminal**
-  candidates and releasing strong references to Candidate Strands and discarded
-  intermediate outcomes, retaining only the memoized **Terminal** Outcome) and
-  `[ENV-OBS-1]` **Completed**. Non-deciding candidates remain **Undelivered**
-  and follow `[COMP-RULES-1.2]`.
+  Across all paths (**Active** and **Immediate-Terminal**), every pre-terminal
+  side effect must complete **before** committing visible **Terminal** state
+  (`[CORE-EXEC-3]` #4): on decided paths, `[COMP-FIRST-1]` deferred suppression,
+  marking incorporated candidates **Delivered** (`[CORE-SCOPE-4]`) — all
+  candidates on full-collection decision, or only the single deciding candidate
+  on short-circuit decision, and never if early-terminated before deciding — and
+  short-circuit non-joining **Cancel** forwarding (`[COMP-RULES-1.2]`); on
+  direct early-termination paths (*Cancelled* or *Timed Out*), non-joining
+  **Cancel** forwarding to all snapshotted candidates (`[COMP-RULES-1.2]`); and
+  on all paths, **Bounded Runtime Retention** (`[CORE-SCOPE-2]`) — detaching
+  completion listeners from still-**Non-Terminal** candidates and releasing
+  strong references to Candidate Strands and discarded intermediate outcomes,
+  retaining only the memoized **Terminal** Outcome — and `[ENV-OBS-1]`
+  completion. Non-deciding candidates are not marked **Delivered** by the
+  Composition and follow `[COMP-RULES-1.2]`.
 
 #### `[COMP-RULES-1.2]` Delegated Lifecycle Control & Cancellation Forwarding
 
@@ -101,44 +106,44 @@ cancellation and discard control over that Strand to the Composition (while
 `[CORE-SCOPE-2]` structural containment and **Exit Join** remain permanently
 with the candidate's **Owning Scope**). Composition never automatically shields
 same-Scope or ancestor-Scope candidates; callers retaining an independent
-lifecycle for a shared Strand wrap it in a pure-coordination cancellation shield
-(`[CORE-STRAND-5]`), so cancelling or discarding an undelivered shield leaves
-the shared Strand, its **Scope-Exit Policy**, and its **Outcome Delivered**
-status untouched.
+lifecycle for a shared Strand wrap it in a strictly one-way cancellation shield
+(`[CORE-STRAND-5]`), so the Composition operates solely on the shield without
+affecting the shared Strand's lifecycle state, **Scope-Exit Policy**, or
+**Outcome Delivered** status.
 
-Across all Composition modes, cancellation propagates non-joiningly by Strand
-identity. Only the **winning** `[CORE-STRAND-1]` **Early-Termination
-Initiation** forwards cancellation (losing triggers while *Cancelling* or
-**Terminal** do not re-trigger forwarding), and it must forward non-joining
-**Cancel** to the applicable snapshotted candidates **synchronously before
-initiation returns**:
+Across all Composition modes, candidate **Cancel** forwarding propagates
+non-joiningly by Strand identity and synchronously without waiting on unwinding
+— before a winning `[CORE-STRAND-1]` **Early-Termination Initiation** returns or
+before short-circuit commits **Terminal** (`[CORE-STRAND-1]`):
 
 * **Short-Circuit & Direct Early-Termination Forwarding**: Whenever a
   Composition short-circuits (`[COMP-ALL-1]` first failure, `[COMP-FIRST-1]`
   first success), or on a winning `[CORE-STRAND-1]` **Early-Termination
-  Initiation** of the **Non-Terminal** composed Strand into *Cancelled* or
+  Initiation** of the **Non-Terminal** composed Strand into *Cancelled*
+  (including Normal-Exit `Cancel and Discard` per `[CORE-SCOPE-4]` Part 1 #2) or
   *Timed Out*, Composition invokes non-joining **Cancel** (`[CORE-STRAND-5]`) on
-  **every** candidate by Strand identity (excluding the single deciding
-  candidate on short-circuit), regardless of each candidate's **Owning Scope**
-  and including any candidate already **Terminal** (transitioning its
-  **Scope-Exit Policy** to `Cancel and Discard`).
-* **Owning-Scope Shutdown Forwarding**: Once a Composition's **Owning Scope**
-  has entered *Shutting Down* (`[CORE-SCOPE-4]` Part 1 #2), a **Non-Terminal**
-  Composition must not claim a natural decision (short-circuit or
-  full-collection, regardless of whether a candidate reached **Terminal** before
-  or during *Shutting Down*, including same-Scope candidates transitioning to
-  *Scope Shutdown* ahead of the Composition) and must instead terminate via its
-  winning `[CORE-STRAND-1]` **Early-Termination Initiation** (*Scope Shutdown*
-  under Owning-Scope Shutdown Forwarding, unless *Cancelled* or *Timed Out*
-  wins). On a winning `[CORE-STRAND-1]`
-  **Early-Termination Initiation** (*Scope Shutdown*) of the **Non-Terminal**
-  composed Strand from its Owning Scope's **Scope Shutdown** (`[CORE-SCOPE-4]`),
-  Composition forwards non-joining **Cancel** (`[CORE-STRAND-5]`) to
-  **ancestor-Scope** candidates only (including any already **Terminal**), while
-  allowing the Owning Scope's **Scope Shutdown** to interrupt same-Scope
-  **Non-Terminal** candidates directly into *Scope Shutdown* (preserving
-  pre-shutdown same-Scope `[CORE-FAIL-4]` **Reportable Failure(s)** for
-  `[CORE-SCOPE-4]` Part 2 Disposition).
+  **every** candidate (excluding the single deciding candidate on
+  short-circuit), regardless of each candidate's **Owning Scope** and including
+  any candidate already **Terminal** (transitioning its **Scope-Exit Policy** to
+  `Cancel and Discard`).
+* **Owning-Scope Shutdown Detachment (No Candidate Cancellation Forwarding)**:
+  Obeying `[CORE-SCOPE-5]` **Teardown Isolation** and `[CORE-SCOPE-4]` Part 1 #2
+  **Shutdown Order Independence** (suppressing natural decisions on *Shutting
+  Down* without prematurely initiating *Scope Shutdown* and deferring
+  termination to Pass 1 or Pass 2, with Pass 2 initiating *Scope Shutdown* on
+  each owned Composition (detaching without forwarding) — or draining its
+  already-won direct early-termination or short-circuit **Cancel** forwarding —
+  strictly before initiating *Scope Shutdown* on any of its same-Scope
+  candidates, transitively across nested same-Scope Compositions), on a winning
+  `[CORE-STRAND-1]` **Early-Termination Initiation** (*Scope Shutdown*) of a
+  **Non-Terminal** composed Strand from its Owning Scope's **Scope Shutdown**,
+  Composition detaches from all candidates without forwarding **Cancel** to any
+  candidate (neither same-Scope nor ancestor-Scope) — allowing the Owning
+  Scope's own **Scope Shutdown** to stop same-Scope **Non-Terminal** candidates
+  directly into *Scope Shutdown*, preserving any already-**Terminal**
+  same-Scope candidates' `[CORE-FAIL-4]` **Reportable Failure(s)** for
+  `[CORE-SCOPE-4]` Part 2 Disposition, and leaving ancestor-Scope candidates
+  under their own Owning Scope's lifecycle control.
 
 ---
 
@@ -162,7 +167,7 @@ Following `[COMP-RULES-1]`, disjunctive Composition resolves to the value of the
 first candidate observed **Terminal** in *Succeeded*:
 
 * **Empty Candidate Sequence**: Synchronously rejected as an argument
-  precondition before the *Open* Scope check ([`core.md`](core.md) §1.4).
+  precondition ([`core.md`](core.md) §1.4).
 * **Winner Short-Circuit**: As soon as any candidate is observed **Terminal** in
   *Succeeded* (per `[COMP-RULES-1.1]`), Composition forwards non-joining
   **Cancel** (`[COMP-RULES-1.2]`) to all other candidates and succeeds with that
@@ -174,8 +179,12 @@ first candidate observed **Terminal** in *Succeeded*:
   Strictly upon deciding to fail (once **every** candidate is **Terminal** in a
   **Failed** Outcome), Composition attaches each remaining candidate's unwrapped
   failure cause in observation order via `[CORE-FAIL-4]` #1 onto the unwrapped
-  primary failure cause of the first candidate observed **Terminal** in a
-  **Failed** Outcome, and enters general *Failed* with that primary cause.
+  primary failure cause instance of the first candidate observed **Terminal** in
+  a **Failed** Outcome and enters general *Failed* with that primary cause. This
+  mutates that cause's suppressed list in place even if the candidate was
+  wrapped in a `[CORE-STRAND-5]` Cancellation Shield; callers requiring
+  completely isolated per-candidate failure instances across shared Strands use
+  `[COMP-SETTLE-1]`.
 
 ### `[COMP-SETTLE-1]` Settlement Composition (All-Completed)
 
@@ -184,5 +193,6 @@ is **Terminal** and resolves to the repeatable ordered sequence of
 **Containerized** candidate **Outcomes** (`[CORE-FAIL-3]`) in **input order**:
 
 * **Failure Isolation**: Candidate **Failed** Outcomes never fail a settlement
-  Composition or cancel sibling candidates (only early termination of the
-  composed Strand itself forwards cancellation per `[COMP-RULES-1.2]`).
+  Composition or cancel sibling candidates (only direct early termination
+  (*Cancelled* or *Timed Out*) of the composed Strand itself forwards
+  cancellation per `[COMP-RULES-1.2]`).

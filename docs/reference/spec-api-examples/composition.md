@@ -50,7 +50,7 @@ assert all.state() == Strand.State.FAILED;
 assert allResult.failure() instanceof CancellationException;
 ```
 
-### `[COMP-RULES-1.2]` Delegated Lifecycle Control, Explicit `Strands.shield` & Ancestor-Scope Shutdown Forwarding
+### `[COMP-RULES-1.2]` Delegated Lifecycle Control, Explicit `Strands.shield` & Scope Shutdown Detachment
 
 ```java
 // 1. Short-circuit & direct cancel/timeout cancel ALL non-deciding candidates
@@ -60,11 +60,12 @@ Strand<String> sharedExpensive = Strands.async(this::expensiveSharedCall);
 Strand<String> fastFallback = Strands.async(() -> "fast-winner");
 
 String winner = StrandCompositions.firstSuccessful(
-    Strands.shield(sharedExpensive), // Shield absorbs cancellation.
+    Strands.shield(sharedExpensive), // Strictly one-way shield: isolates cancel & delivery.
     fastFallback
 ).await();
 assert "fast-winner".equals(winner);
-// sharedExpensive is STILL running untouched (and must still be accounted for):
+// sharedExpensive is STILL running untouched (and even if its shield had won,
+// the caller / Owning Scope remains responsible for accounting for it):
 String sharedResult = sharedExpensive.await();
 
 // 2. Direct cancellation of the Composition cancels all candidates uniformly:
@@ -76,12 +77,11 @@ Result<List<Result<String>>> settledResult = settled.awaitResult();
 assert settledResult.isFailed();
 assert settled.state() == Strand.State.CANCELLED;
 
-// 3. Owning-Scope Scope Shutdown forwarding (ancestor-Scope only):
+// 3. Owning-Scope Scope Shutdown detachment (no candidate cancellation forwarding):
 //    If an in-flight Composition in a Child Scope is terminated by Child Scope
-//    Shutdown, it forwards cancel() to ancestor candidates (any Strands.shield
-//    wrapper absorbs that cancel() without cancelling the underlying Strand),
-//    while letting Child Scope Shutdown interrupt same-Scope candidates directly
-//    into SCOPE_SHUTDOWN (preserving pre-shutdown same-Scope Reportable Failures):
+//    Shutdown, it detaches from all candidates without forwarding cancel() to
+//    either same-Scope or ancestor-Scope candidates (upholding [CORE-SCOPE-5]
+//    Teardown Isolation and preserving pre-shutdown same-Scope failures):
 Strand<String> ancestor = Strands.async(this::fetchOuter);
 try {
   Strands.scope(() -> {
@@ -93,13 +93,14 @@ try {
     doBlockingServiceCall();
     throw new IllegalStateException("child-scope-aborted");
     // On Child Scope Shutdown:
-    // - 'comp' is still Non-Terminal -> forwards cancel() ONLY to 'ancestor' (ancestor-Scope)
+    // - 'comp' detaches without forwarding cancel() to 'ancestor' or 'innerFail'
     // - 'innerFail' (same-Scope) keeps its Unassigned policy, so its IOException is
     //   attached as suppressed on IllegalStateException("child-scope-aborted").
   });
 } catch (IllegalStateException ex) {
   // ex.getSuppressed() contains IOException("inner-io").
-  // 'ancestor' was cancelled (Cancel and Discard), so the outer Scope exits cleanly.
+  // 'ancestor' remains owned by the outer Scope and must be accounted for here:
+  String ancestorResult = ancestor.await();
 }
 ```
 
@@ -149,7 +150,7 @@ assert "from-replica".equals(winner);
 // because 'replica' succeeded. All losing candidates received cancel().
 
 // 2. All candidates fail: primary failure is first observed failure in completion order,
-//    with remaining failures attached cycle-safely as suppressed in observation order:
+//    with remaining failures attached as suppressed in observation order:
 Strand<String> f1 = Strands.async(() -> { throw new IOException("first-failure"); });
 Strand<String> f2 = Strands.async(() -> { throw new IllegalStateException("second-failure"); });
 // Assume 'f1' fails before 'f2':
@@ -165,7 +166,7 @@ assert allFailed.failure().getSuppressed()[0] instanceof IllegalStateException;
 // Empty sequence succeeds immediately with an unmodifiable empty List (e.g. Collections.emptyList()):
 List<Result<String>> emptySettled =
     StrandCompositions.<String>allCompleted(List.of()).await();
-assert emptySettled.isEmpty();
+assert emptySettled.isEmpty() && !emptySettled.contains(null);
 
 // Waits for ALL candidates without cancelling siblings on failure;
 // returns input-order immutable List<Result<T>>:

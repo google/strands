@@ -13,10 +13,10 @@
 ### `[CORE-EXEC-1..3]` Single-Execution Permit & Cooperative Interleaving
 
 Within one Execution Tree, Strands interleave **only** at Suspension Points
-(blocking I/O, locks, `await()`). Mutable local state shared across sibling
-Strands in the same tree needs no locks because permit handoff establishes
-*happens-before* visibility (`[CORE-EXEC-3]` #5), while scheduling order between
-ready Strands remains non-deterministic (`[CORE-EXEC-5]`):
+(blocking I/O, contended locks, `await()`). Mutable local state shared across
+sibling Strands in the same tree needs no locks because permit handoff
+establishes *happens-before* visibility (`[CORE-EXEC-3]` #5), while scheduling
+order between ready Strands remains non-deterministic (`[CORE-EXEC-5]`):
 
 ```java
 StrandsFuture<List<String>> future = Strands.concurrent(() -> {
@@ -72,7 +72,7 @@ Integer total = outer.get();
 ### `[CORE-SCOPE-1]` Current Scope, Downward Visibility & Exact-Owning-Scope Policy
 
 ```java
-// 1. Out-of-Scope instantiation is synchronously rejected:
+// 1. External-Thread instantiation (outside any current Scope) is rejected:
 assertThrows(IllegalStateException.class, () -> Strands.async(() -> 1));
 
 // 2. Downward Outcome Access is allowed; upward and sibling access are rejected:
@@ -112,7 +112,8 @@ Strands.concurrent(() -> {
 
 ```java
 // 1. Unassigned (default on Strands.async): forgetting to deliver escalates
-//    ONE aggregated UndeliveredStrandOutcomeException on normal Scope exit ([ENV-ERR-1]):
+//    ONE aggregated UndeliveredStrandOutcomeException on Normal Scope Exit
+//    ([ENV-ERR-1]):
 Strands.scope(() -> {
   Strands.async(() -> "forgot to await"); // Undelivered Unassigned.
   return "normal-return"; // Return value preserved; UEH receives UNDELIVERED_STRAND_OUTCOME.
@@ -136,16 +137,21 @@ Strands.scope(() -> {
 });
 
 // 3. Cancel and Discard (.onScopeExitCancelAndDiscard() or .cancel()):
-//    Primary Outcome is discarded symmetrically on BOTH normal & exceptional exit,
-//    while unexpected finally-block cleanup failures STILL surface.
+//    Primary Outcome is discarded symmetrically on BOTH Normal and Exceptional
+//    Scope Exits, while unexpected finally-block cleanup failures STILL surface.
 Strands.scope(() -> {
   Strands.async(() -> {
     try {
       return warmCache();
     } finally {
       // If this throws IllegalStateException while unwinding, it is NOT discarded:
-      // - Normal Scope exit -> escalated via [ENV-ERR-1] UNDELIVERED_CANCELLATION_CLEANUP_FAILURE.
-      // - Exceptional Scope exit -> attached via addSuppressed onto exiting failure.
+      // - Normal Scope Exit -> escalated via [ENV-ERR-1]
+      //   UNDELIVERED_CANCELLATION_CLEANUP_FAILURE.
+      // - Exceptional Scope Exit -> attached via addSuppressed onto the exiting
+      //   failure here in Strands.scope(...) (in general per [CORE-SCOPE-4]
+      //   Part 2: attached onto the exiting failure or a Cancelling Strand's
+      //   promised stop cause, escalating only when an externally cancelled
+      //   Top-Level Scope returns normally).
     }
   }).onScopeExitCancelAndDiscard();
 
@@ -170,9 +176,9 @@ Strands.scope(() -> {
 ### `[CORE-SCOPE-4]` Exceptional Scope Exit, Scope Shutdown & `Cancel and Discard` Symmetry
 
 ```java
-// 1. Exceptional Scope exit attaches Undelivered Unassigned/Await-and-Report
-//    failures as suppressed, while discarding primary outcomes of Cancel and
-//    Discard Strands symmetrically on BOTH normal and exceptional exit:
+// Exceptional Scope Exit attaches Undelivered Unassigned/Await-and-Report
+// failures as suppressed, while discarding primary outcomes of Cancel and
+// Discard Strands symmetrically on BOTH Normal and Exceptional Scope Exits:
 try {
   Strands.scope(() -> {
     Strand<String> unassignedFail = Strands.async(() -> {
@@ -212,8 +218,11 @@ Strands.concurrent(() -> {
       assert outerThread == Thread.currentThread();
       assert lock.isHeldByCurrentThread();
       // Downward visibility lets the Child Scope observe and await ancestor 'outerWork':
-      assert outerWork.observeResultNow().isEmpty();
+      Optional<Result<String>> outerPeek = outerWork.observeResultNow();
+      assert outerPeek.isEmpty();
       Strands.async(outerWork::await); // Child waiter is stopped by Child Scope Shutdown (SCOPE_SHUTDOWN)
+      // Suspend so the child Strand acquires the permit and begins awaiting 'outerWork':
+      doBlockingServiceCall();
       throw new IOException("child-checked-error");
     }));
   } finally {
@@ -301,15 +310,18 @@ assert unwinding.state().isTerminal();
 
 // 3. Multi-caller repeatability:
 Strand<Object> repeatable = Strands.async(Object::new);
-assert repeatable.await() == repeatable.await(); // Identical memoized reference.
+Object firstRef = repeatable.await();
+Object secondRef = repeatable.await();
+assert firstRef == secondRef; // Identical memoized reference.
 
 // 4. First early-termination trigger wins atomically while CANCELLING:
-Strand<String> timedOut = Strands.async(this::callBackend);
-timedOut.observeResultCancellingAfter(Duration.ZERO); // Initiates TIMED_OUT (CANCELLING).
-timedOut.cancel(); // Losing trigger while CANCELLING: keeps TIMED_OUT.
+Strand<String> cancelled = Strands.async(this::callBackend);
+cancelled.cancel(); // Non-blocking: immediately locks CANCELLING (CANCELLED).
+cancelled.observeResultCancellingAfter(Duration.ZERO); // Losing trigger: keeps CANCELLED.
 
-assert timedOut.awaitResult().failure() instanceof TimeoutException;
-assert timedOut.state() == Strand.State.TIMED_OUT;
+Result<String> cancelledResult = cancelled.awaitResult();
+assert cancelledResult.failure() instanceof CancellationException;
+assert cancelled.state() == Strand.State.CANCELLED;
 ```
 
 ### `[CORE-STRAND-2]` Implicit Child Scope Confines Nested Work
@@ -337,15 +349,18 @@ assert bridgedFail.failure() instanceof IOException;
 CompletableFuture<String> externallyCancelled = new CompletableFuture<>();
 externallyCancelled.cancel(true);
 Strand<String> extStrand = Strands.toStrand(externallyCancelled);
-assert extStrand.awaitResult().failure() instanceof CancellationException;
+Result<String> extResult = extStrand.awaitResult();
+assert extResult.failure() instanceof CancellationException;
 assert extStrand.state() == Strand.State.FAILED;
 
-// 3. Strands-initiated cancel forwards future.cancel(true) synchronously (non-joining)
-//    and transitions immediately to State.CANCELLED:
+// 3. Strands-initiated cancel forwards future.cancel(true) synchronously (non-joining);
+//    finalization may complete asynchronously, so await before observing CANCELLED:
 CompletableFuture<String> pending = new CompletableFuture<>();
 Strand<String> bridged = Strands.toStrand(pending);
 bridged.cancel();
 assert pending.isCancelled();
+Result<String> cancelledResult = bridged.awaitResult();
+assert cancelledResult.isFailed();
 assert bridged.state() == Strand.State.CANCELLED;
 ```
 
@@ -374,25 +389,28 @@ try {
 } catch (FailedTaskException e) {
   // On timeout: waited until rpc finished CANCELLING unwinding.
   // rpc.state() == State.TIMED_OUT, e.getCause() instanceof TimeoutException,
-  // and any finally-block cleanup failure is in e.getCause().getSuppressed().
+  // and any non-absorbed finally-block cleanup failure ([CORE-FAIL-4] #2) is in
+  // e.getCause().getSuppressed().
 }
 
 // 4. Duration.ZERO is ALWAYS an immediate 0 ms deadline (never "infinite"):
-Strand<String> inFlight = Strands.async(this::callBackend);
-Result<String> immediateTimeout = inFlight.awaitResultCancellingAfter(Duration.ZERO);
-assert inFlight.state() == Strand.State.TIMED_OUT;
+Strand<String> pending = Strands.async(this::callBackend);
+Result<String> immediateTimeout = pending.awaitResultCancellingAfter(Duration.ZERO);
+assert pending.state() == Strand.State.TIMED_OUT;
 ```
 
-### `[CORE-STRAND-5]` + `[COMP-RULES-1.2]` Cancellation Shield (`Strands.shield`)
+### `[CORE-STRAND-5]` Cancellation Shield (`Strands.shield`)
 
 ```java
 Strand<Config> sharedConfig = Strands.async(this::loadExpensiveConfig);
 
-// Wrap sharedConfig in a pure-coordination shield before handing to a timeout-bounded caller:
+// Wrap sharedConfig in a strictly one-way pure-coordination shield before
+// handing to a timeout-bounded caller:
 Strand<Config> shielded = Strands.shield(sharedConfig);
 Optional<Result<Config>> quick = shielded.observeResultCancellingAfter(Duration.ofMillis(5));
-// Cancelling, timing out, or discarding an undelivered 'shielded' leaves
-// 'sharedConfig', its policy, and its Outcome Delivered status untouched.
+// Strictly one-way: accessing, delivering, cancelling, timing out, or discarding
+// 'shielded' never mutates 'sharedConfig', its policy, or its Outcome Delivered
+// status (the caller / Owning Scope remains responsible for accounting for it):
 Config config = sharedConfig.await();
 ```
 
@@ -440,7 +458,8 @@ doBlockingServiceCall();
 waiter.cancel();
 waiter.awaitResult();
 assert waiter.state() == Strand.State.CANCELLED;
-assert target.await() != null; // Target survived untouched.
+String targetValue = target.await();
+assert targetValue != null; // Target survived untouched.
 
 // 2. Running Strand throwing InterruptedException directly enters State.FAILED
 //    preserving that exact instance (not State.CANCELLED or State.SCOPE_SHUTDOWN):
@@ -451,19 +470,21 @@ Result<String> ieRes = directInterrupt.awaitResult();
 assert directInterrupt.state() == Strand.State.FAILED;
 assert "explicit-ie".equals(ieRes.failure().getMessage());
 
-// 3. Pre-interrupted caller: non-mutating fast paths (observeResultNow, already-
+// 3. Pre-interrupted caller: non-cancelling fast paths (observeResultNow, already-
 //    Terminal await) succeed without checking interrupt, whereas mutating
 //    observeResultCancellingAfter(Duration.ZERO) checks interrupt BEFORE timing out:
 Thread.currentThread().interrupt();
 try {
-  assert directInterrupt.observeResultNow().isPresent(); // Already Terminal: succeeds.
-  assert directInterrupt.awaitResult().isFailed();       // Already Terminal: skips interrupt check.
+  Optional<Result<String>> peeked = directInterrupt.observeResultNow();
+  assert peeked.isPresent(); // Already Terminal: succeeds.
+  Result<String> fastResult = directInterrupt.awaitResult();
+  assert fastResult.isFailed(); // Already Terminal: skips interrupt check.
 
-  Strand<String> running = Strands.async(this::fetchTargetData);
+  Strand<String> nonTerminal = Strands.async(this::fetchTargetData);
   assertThrows(InterruptedException.class,
-      () -> running.observeResultCancellingAfter(Duration.ZERO));
-  assert !Thread.currentThread().isInterrupted(); // Flag cleared on throw; 'running' NOT timed out.
-  running.cancel();
+      () -> nonTerminal.observeResultCancellingAfter(Duration.ZERO));
+  assert !Thread.currentThread().isInterrupted(); // Flag cleared on throw; 'nonTerminal' NOT timed out.
+  nonTerminal.cancel();
 } finally {
   Thread.interrupted();
 }
@@ -510,13 +531,14 @@ boolean exists =
     };
 ```
 
-### `[CORE-FAIL-4]` Absorbed `InterruptedException` vs. Suppressed Cleanup Failures While `CANCELLING`
+### `[CORE-FAIL-4]` Absorbed Cancellation Signifiers vs. Suppressed Cleanup Failures While `CANCELLING`
 
 ```java
-// While a Strand is CANCELLING, expected InterruptedException is absorbed, while
-// unexpected non-interruption cleanup failures (such as a throwing close()
-// suppressed onto InterruptedException) attach via addSuppressed onto the locked
-// stop cause (preserving State.CANCELLED):
+// While a Strand is CANCELLING, expected cancellation signifiers
+// (InterruptedException, ScopeShutdownException, CancellationException) are
+// absorbed per [CORE-FAIL-4] #2, while unexpected non-absorbed cleanup failures
+// (such as a throwing close() suppressed onto InterruptedException) attach via
+// addSuppressed onto the locked stop cause (preserving State.CANCELLED):
 Strand<String> cancelling = Strands.async(() -> {
   try (AutoCloseable _ = () -> { throw new IllegalStateException("close-bug"); }) {
     return awaitBackendStream(); // Throws InterruptedException when cancelled (absorbed)
@@ -540,9 +562,10 @@ JVM/GC-dependent, or timing-sensitive, and are intentionally verified via
 conformance tests rather than inline user-facing code snippets:
 
 * **`[CORE-EXEC-1]` Fail-closed scheduler rejection & non-starving deadlines:**
-  Rejecting root launches when custom Virtual Thread scheduling is unavailable
-  (unless explicitly overridden via the unsafe-parallel system property), and
-  firing off-permit deadline timers even under compute-bound loops.
+  Rejecting Execution Tree or Managed Execution launches when custom Virtual
+  Thread scheduling is unavailable (unless explicitly overridden via the opt-in
+  unsafe parallel deployment override), and firing off-permit deadline timers
+  even under compute-bound loops.
 * **`[CORE-EXEC-2]` Carrier-pinning self-deadlock:** Blocking while pinning the
   carrier thread prevents the Single-Execution Permit from yielding (noted
   inline above).
@@ -553,7 +576,7 @@ conformance tests rather than inline user-facing code snippets:
   the anti-pattern comment above).
 * **`[CORE-EXEC-6]` Full 5-stage Managed Execution VT envelope choreography:**
   Exact ordering of pre-cancel check (`discard`), Logical Context install,
-  body + Scope Exit Join, unconditional context restore, and **Terminal** /
+  body + Scope close, unconditional context restore, and **Terminal** /
   *Terminated* publication (individual observables are illustrated across
   `core.md` and [`environment.md`](environment.md)).
 * **`[CORE-SCOPE-2]` Bounded Runtime Retention:** Releasing runtime tracking

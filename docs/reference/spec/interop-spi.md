@@ -4,10 +4,13 @@ This document is the normative semantic specification (`[INTEROP-SPI-*]`) for
 the **Strands Cross-Runtime Interoperability SPI**, building on the
 [Core Specification](core.md) (`[CORE-*]`) and
 [Environment Specification](environment.md) (`[ENV-*]`). Concrete Java SPI
-signatures are documented in [`api-design.md`](../api-design.md), illustrative non-normative
-Java examples in [`spec-api-examples/interop-spi.md`](../spec-api-examples/interop-spi.md), internal runtime
-mechanics in `architecture.md`, and companion specifications in the
-[Specification Index](index.md).
+signatures are documented in [`api-design.md`](../api-design.md), integration
+assumptions and non-goals in
+[`integration-assumptions.md`](../integration-assumptions.md), illustrative
+non-normative Java examples in
+[`spec-api-examples/interop-spi.md`](../spec-api-examples/interop-spi.md),
+internal runtime mechanics in `architecture.md`, and companion specifications in
+the [Specification Index](index.md).
 
 ---
 
@@ -15,12 +18,29 @@ mechanics in `architecture.md`, and companion specifications in the
 
 | SPI Concept | Normative Definition |
 | :--- | :--- |
-| **Captured Scope Handle** | A thread-safe handle bound at construction time to the current *Open* **Scope** (`[CORE-SCOPE-1]` #1) and its callsite **Logical Context Snapshot** (`[ENV-CTX-1]` #1), permitting deferred **Managed Execution** submissions into that Scope from any thread (`[INTEROP-SPI-SCOPE-1]`). |
-| **Captured Execution Tree Handle** | A thread-safe handle bound at construction time **only** to the current **Execution Tree** (holding no **Logical Context Snapshot**), permitting conditional **Independent Top-Level Scope** submissions (`[INTEROP-SPI-TOPLEVEL-1]`) and conditional unscoped **Permit-Sharing Callback Turns** (`[INTEROP-SPI-PAIRED-1]`). |
+| **Captured Scope Handle** | A thread-safe handle bound at construction time to the current *Open* **Scope** (`[CORE-SCOPE-1]` #1) and its callsite **Logical Context Snapshot** (`[ENV-CTX-1]`), permitting deferred **Managed Execution** submissions into that Scope from any thread (`[INTEROP-SPI-SCOPE-1]`). |
+| **Bridged Child Strand** (`Uniformly Undelivered`) | A Child Strand spawned on a **Captured Scope Handle** (`[INTEROP-SPI-SCOPE-1]` #1) with atomic **Scope-Exit Policy** `Cancel and Discard`, exposed via an **External Completion Handle**, and **Uniformly Undelivered** (observing, awaiting, or listening on that handle never marks the Strand's Outcome **Delivered**). |
+| **Raw Continuation Slice** | Scope-owned **Managed Execution** submitted on a **Captured Scope Handle** with its construction-time **Logical Context Snapshot**, running directly in the captured Scope without a Strand, implicit Child Scope, Outcome, or `[ENV-OBS-1]` events, escalating non-absorbed escaping exceptions to `[ENV-ERR-1]` (`[INTEROP-SPI-SCOPE-1]` #2). |
+| **Captured Execution Tree Handle** | A thread-safe handle bound at construction time **only** to its target **Execution Tree** (holding no **Logical Context Snapshot**), permitting conditional **Independent Top-Level Scope** submissions (`[INTEROP-SPI-TOPLEVEL-1]`) and conditional unscoped **Permit-Sharing Callback Turns** (`[INTEROP-SPI-PAIRED-1]`); once the target Execution Tree is *Terminated* (`[CORE-SCOPE-6]` #3), conditional handle submissions perform **Conditional Submission Refusal** (subject to `[INTEROP-SPI-PAIRED-1]`'s fail-closed guard). |
 | **Permit-Sharing Callback Turn** | An unscoped synchronous callback conditionally enqueued onto a **Captured Execution Tree Handle** so an external single-threaded runtime executes as a **Permit Holder** serialized under that Execution Tree's **Single-Execution Permit** (`[INTEROP-SPI-PAIRED-1]`). |
 | **Companion Attachment** | An optional thread-safe, tree-owned closeable cross-framework resource bound 1:1 to an **Execution Tree** (never to an individual Scope) for the lifetime of that Execution Tree (`[INTEROP-SPI-ATTACH-1]`). |
 | **Ambient Execution Tree** | An **Execution Tree** bound by a host server framework into its native platform/request context and exposed read-only outside any current Scope via the **Environment**'s ambient lookup hook (`[INTEROP-SPI-DISCOVERY-1]`). |
-| **Conditional Submission Refusal** | Non-throwing refusal on conditional handle submissions **after** required argument validation ([`core.md`](core.md) §1.4) when the target is outside its accepting lifecycle state, returning a refusal indicator without starting execution, installing Logical Context, emitting `[ENV-OBS-1]` events, submitting to a **Backing Executor**, or mutating state. Pre-capture refusal skips Logical Context capture; concurrent post-capture refusal obeys `[ENV-CTX-1]` #1 **discard/release** (contrasted with **Synchronous Rejection** in [`core.md`](core.md) §1.4). |
+| **Conditional Submission Refusal** | Non-throwing refusal on conditional handle submissions **after** required argument validation ([`core.md`](core.md) §1.4) and any fail-closed scheduling guard (`[INTEROP-SPI-PAIRED-1]`) when the target is outside its accepting lifecycle state, returning a refusal indicator without starting execution, installing Logical Context, emitting `[ENV-OBS-1]` events, submitting to a **Backing Executor**, or mutating state. Pre-capture refusal skips Logical Context capture or **Logical Context Snapshot** application; concurrent post-capture refusal on direct per-execution captures obeys `[ENV-CTX-1]` #1 **discard/release**, whereas Snapshot-derived submissions never invoke **discard/release** (`[ENV-CTX-1]` #2; contrasted with **Synchronous Rejection** in [`core.md`](core.md) §1.4). |
+
+Unless narrowed below, all Interop SPI operations are **`Any-Thread`** ·
+**`Non-Blocking`**, **`Interrupt-Tolerant`** ([`core.md`](core.md) §1.4):
+
+* **Pure Current-Context Lookups & Per-Environment Companion Attachment
+  Configuration**: Strengthen **`Non-Blocking`** to **`Non-Suspending`**.
+  Current Execution Tree handle lookup, current Environment lookup
+  (`[INTEROP-SPI-TOPLEVEL-1]`), and per-Environment Companion Attachment
+  configuration (`[INTEROP-SPI-ATTACH-1]` #1) remain **`Any-Thread`**, while
+  current Companion Attachment lookup (`[INTEROP-SPI-ATTACH-1]`) requires
+  **`Strands-Thread`**.
+* **Ambient Execution Tree Discovery (`[INTEROP-SPI-DISCOVERY-1]`)**: Requires
+  **`External-Thread`** · **`Non-Blocking`**, **`Interrupt-Tolerant`**
+  *(excluding cold first-time `[ENV-DEFAULT-2]` resolution when no explicit
+  Environment is supplied)*.
 
 ---
 
@@ -32,10 +52,10 @@ An external runtime may conditionally capture a **Captured Scope Handle** from
 the current *Open* Scope (`[CORE-SCOPE-1]`) — returning absent **before**
 invoking Logical Context capture whenever outside any Scope or when the current
 Scope is *Shutting Down*, and otherwise capturing a reusable construction-time
-**Logical Context Snapshot** (`[ENV-CTX-1]`, never invalidated by submission
-refusal, launch failure, or pre-cancellation; snapshot capture exceptions
-propagate synchronously per [`core.md`](core.md) §1.4) — to submit **Managed
-Execution** owned by that Scope from any thread:
+**Logical Context Snapshot** (`[ENV-CTX-1]`) — to submit **Managed Execution**
+owned by that Scope from any thread. That snapshot is never invalidated by
+submission refusal, launch failure, or pre-cancellation; snapshot capture
+exceptions or null returns synchronously reject per [`core.md`](core.md) §1.4:
 
 * **Execution Modes (Conditional Only)**: Both modes execute on Scope-owned
   Virtual Threads governed by `[CORE-EXEC-1..3]`, `[CORE-EXEC-6]`,
@@ -46,43 +66,47 @@ Execution** owned by that Scope from any thread:
      **Scope-Exit Policy = `Cancel and Discard`** (`[CORE-SCOPE-3]`), executing
      the `[CORE-EXEC-6]` envelope inside an implicit **Child Scope**
      (`[CORE-STRAND-2]`), and bridged to a unified **External Completion
-     Handle** (`[CORE-SCOPE-7]`, with non-joining cancellation forwarding to
-     `[CORE-STRAND-5]` **Cancel** and all handle completion and termination
-     operations bound to the Child Strand's **Terminal** boundary per
-     `[CORE-EXEC-3]` #4 unless already resolved by non-joining handle
-     cancellation).
-     * **Uniformly Undelivered**: Observing, awaiting, or attaching listeners to
-       the bridged External Completion Handle **never** marks the underlying
-       Child Strand's Outcome **Delivered** (`[CORE-SCOPE-4]`). Accordingly,
-       primary Outcomes and any suppressed non-interruption unwinding, cleanup,
-       or Logical Context restoration failures follow `[CORE-SCOPE-4]` Part 2
-       and `[CORE-FAIL-4]` disposition for **Undelivered** `Cancel and Discard`
-       Strands — intentionally preferring conservative reporting over silent
-       loss when external completion-handle listeners ignore cancellation. If
-       non-joining handle cancellation resolves the bridged handle before a
-       *Failed* Child Strand's non-interruption failure is delivered to that
-       handle (including any non-interruption suppressed failure on an absorbed
-       `InterruptedException`), that undelivered failure escalates unwrapped as
-       **Undelivered Cancellation Cleanup Failure** (`[CORE-FAIL-4]` #3,
-       `[ENV-ERR-1]`, matching `[CORE-SCOPE-7]`) synchronously before the Child
-       Strand reaches **Terminal** (and thus before Owning Scope exit and handle
-       termination visibility).
-  2. **Raw Continuation Slices** (**Outcome-Less Managed Execution**,
-     [`core.md`](core.md) §1.2): Runs `[CORE-EXEC-6]` directly with the captured
-     Scope installed as current Scope — without creating a Strand, implicit
-     Child Scope, or `[ENV-OBS-1]` events — absorbing bare
-     `InterruptedException` **only** when unwinding under **Scope Shutdown**;
-     all other escaping, suppressed, or Logical Context install/restore failures
-     (including any `InterruptedException` escaping while the captured Scope is
-     still *Open*) escalate as **Unhandled Continuation Slice Failure** per
-     `[CORE-FAIL-4]` #2–#3 and `[ENV-ERR-1]`.
+     Handle** (`[CORE-SCOPE-7]`). Direct non-joining handle cancellation
+     atomically resolves the handle as cancelled and, strictly **after** winning
+     that commit and strictly **before** returning and dispatching
+     pre-registered ordinary completion listeners, synchronously invokes
+     `[CORE-STRAND-5]` **Cancel** (`[CORE-SCOPE-7]`). Handle termination
+     operations bind unconditionally to the Child Strand's **Terminal**
+     boundary (`[CORE-EXEC-3]` #4); only handle completion resolution bypasses
+     **Terminal** on direct non-joining handle cancellation. Once the Child
+     Strand reaches **Terminal**, handle finalization atomically resolves the
+     handle (if not already cancelled) together with publishing visible
+     *Terminated* before dispatching completion and termination listeners, and
+     finishes before the Owning Scope's **Exit Join** (`[CORE-SCOPE-4]` Part 1
+     #3) completes. Unless resolved by direct handle cancellation
+     (`[CORE-SCOPE-7]`), the handle delivers the return value or fails with the
+     unwrapped cause — including the unwrapped stop cause when stopped by
+     Owning-Scope *Cancelled* or *Scope Shutdown*.
+     * **Uniformly Undelivered & Part 2 Disposition**: Observing, awaiting, or
+       attaching listeners to the bridged External Completion Handle **never**
+       marks the underlying Child Strand's Outcome **Delivered**
+       (`[CORE-SCOPE-4]`). Accordingly, primary Outcomes and any suppressed
+       non-absorbed unwinding or cleanup failures on specialized stop states
+       (*Cancelled* / *Scope Shutdown*) are owned exclusively by
+       `[CORE-SCOPE-4]` Part 2 and `[CORE-FAIL-4]` disposition for
+       **Undelivered** `Cancel and Discard` Strands — intentionally preferring
+       conservative reporting over silent loss when external completion-handle
+       listeners ignore cancellation (`IA-SPI-5`).
+  2. **Raw Continuation Slices**: Runs directly inside the captured Scope
+     without an associated Strand, implicit Child Scope, Outcome, Scope-Exit
+     Policy, External Completion Handle, or `[ENV-OBS-1]` observer events.
+     Slices obey `[CORE-SCOPE-4]` Part 1 #2–#3 interruption/Exit Join, absorb
+     `[CORE-FAIL-4]` #2 signifiers **only** when unwinding under **Scope
+     Shutdown**, and escalate all non-absorbed escaping exceptions (including
+     unwinding cleanup failures) synchronously to `[ENV-ERR-1]` as **Unhandled
+     Continuation Slice Failure** (`[CORE-FAIL-4]` #3).
 * **Conditional Shutdown Refusal & Zero-Leak Launch Failure**: Once the captured
   Scope enters *Shutting Down*, both submission modes perform **Conditional
-  Submission Refusal**. If any synchronous launch failure occurs while the Scope
-  is *Open* (for example, **Logical Context Snapshot** application, Virtual
-  Thread creation, or custom **Backing Executor** submission per
-  `[ENV-SCHED-1]`), submission synchronously rejects without emitting
-  `[ENV-OBS-1]` events, mutating Scope state, or leaving any leaked owned work.
+  Submission Refusal**. If any pre-registration synchronous launch failure
+  occurs while the Scope is *Open* (for example, **Logical Context Snapshot**
+  application; mid-tree **Backing Executor** rejections follow `[ENV-SCHED-1]`),
+  submission synchronously rejects without emitting `[ENV-OBS-1]` events,
+  mutating Scope state, or leaving any leaked owned work.
 
 ### `[INTEROP-SPI-PAIRED-1]` Permit-Sharing Callback Turns
 
@@ -92,90 +116,104 @@ Execution Tree) may conditionally enqueue an unscoped **Permit-Sharing Callback
 Turn** so its callbacks and Strands **Managed Execution** share one
 **Single-Execution Permit**:
 
-* **Conditional Non-Retaining Enqueue & Permit-Acquisition Gate**:
-  * Enqueue atomically checks whether the target Execution Tree is *Active*.
-    When the target Execution Tree is not yet *Active*
-    (`[INTEROP-SPI-ATTACH-1]`) or is *Terminated* (`[CORE-SCOPE-6]` #2),
-    enqueue performs **Conditional Submission Refusal**.
-  * While *Active*, enqueue dispatches asynchronously (never executing inline on
-    the calling thread) and returns accepted **without** retaining the Execution
-    Tree in *Active* (`[CORE-SCOPE-6]` #2; if a custom **Backing Executor**
-    throws during submission while *Active*, enqueue synchronously rejects per
-    `[ENV-SCHED-1]` rather than returning **Conditional Submission Refusal**).
+* **Fail-Closed Guard, Conditional Non-Retaining Enqueue & Permit-Acquisition
+  Gate**:
+  * **Fail-Closed Guard**: Enqueuing a **Permit-Sharing Callback Turn** requires
+    custom Virtual Thread scheduling to be active (`[CORE-EXEC-1]`, matching
+    `[ENV-SCHED-1]`) and is synchronously rejected otherwise — checked
+    **before** *Terminated* Conditional Submission Refusal, including under an
+    opt-in unsafe parallel deployment override (`IA-SPI-6`).
+  * Enqueue atomically checks whether the target Execution Tree is *Active*
+    (performing **Conditional Submission Refusal** once *Terminated* per §1) and
+    upholds `[ENV-SCHED-1]` **Backing Executor** quiescence: any racing enqueue
+    whose tree transitions before submission either refuses or silently drops
+    the turn without calling the **Backing Executor**. While *Active*, enqueue
+    dispatches asynchronously (never executing inline on the calling thread) and
+    returns accepted **without** retaining the Execution Tree in *Active*
+    (`[CORE-SCOPE-6]` #3; mid-tree **Backing Executor** submission failures
+    follow `[ENV-SCHED-1]`).
   * **Permit-Acquisition Gate**: Because accepted turns do not keep the
-    Execution Tree *Active*, an accepted turn executes **if and only if** the
-    Execution Tree is still *Active* when that turn acquires the
-    **Single-Execution Permit** (once it holds the permit, it runs to completion
-    under the permit before tree teardown — Companion Attachment close and
-    Backing Executor drain — and final *Terminated* visibility can complete).
-    Any accepted turn that has not yet acquired the permit when the Execution
-    Tree transitions to *Terminated* (via `[CORE-SCOPE-6]` #2 or a
-    `[INTEROP-SPI-TOPLEVEL-1]` launch-failure rollback) is silently discarded
-    without executing, obeying `[ENV-SCHED-1]` Backing Executor quiescence
-    (including on `[INTEROP-SPI-TOPLEVEL-1]` rollback-triggered teardown).
+    Execution Tree *Active*, an accepted turn acquires the **Single-Execution
+    Permit** **if and only if** the Execution Tree is still *Active* (prior to
+    `[CORE-EXEC-6]` #5's atomic *Active* → *Terminated* transition); once a turn
+    acquires the permit, it runs to completion strictly before Companion
+    Attachment teardown (`[INTEROP-SPI-ATTACH-1]`) and visible Execution Tree
+    termination (`[CORE-EXEC-3]` #2, `[CORE-EXEC-6]` #5; if the tree transitions
+    to *Terminated* while that turn is unmounted mid-execution, its remaining
+    work completes before teardown while any tree-handle submissions return
+    **Conditional Submission Refusal**). Any accepted turn that has not yet
+    acquired the permit when the tree transitions to *Terminated* is silently
+    discarded without executing, obeying `[ENV-SCHED-1]` Backing Executor
+    quiescence.
 * **Unscoped Asynchronous Permit-Holder Serialization & Visibility**:
   * For every executed Permit-Sharing Callback Turn, enqueue *happens-before*
     callback start (`[CORE-EXEC-3]` #3 **Execution Entry**), execution runs as a
     **Permit Holder** obeying `[CORE-EXEC-1]` mutual exclusion and
     `[CORE-EXEC-3]` #5 **Permit Handoff** across the tree, and callback
-    completion *happens-before* Companion Attachment close
-    (`[INTEROP-SPI-ATTACH-1]`) and *Terminated* visibility (`[CORE-SCOPE-6]`
-    #2).
+    completion *happens-before* Companion Attachment teardown
+    (`[INTEROP-SPI-ATTACH-1]`) and visible Execution Tree termination
+    (`[CORE-EXEC-3]` #2, `[CORE-EXEC-6]` #5).
   * Permit-Sharing Callback Turns execute **outside** any current Scope (so
     `[CORE-SCOPE-1]` rejects Scope-bound creation during raw turns; structured
     Strands work opens an Independent Top-Level Scope per
     `[INTEROP-SPI-TOPLEVEL-1]`), are a non-propagating `[ENV-CTX-1]` boundary
     (never installing Logical Context), and emit no `[ENV-OBS-1]` events.
-* **Non-Blocking Safety, Carrier Hygiene & Exception Isolation**:
-  * Because a Permit-Sharing Callback Turn is a non-suspending Permit Holder, it
-    must be **non-blocking** (it must neither block carrier threads nor reach a
-    **Suspension Point** per `[CORE-EXEC-2]`; blocking retains the
-    **Single-Execution Permit** without unmounting and self-deadlocks if waiting
-    on uncompleted execution in the same Execution Tree).
-  * On every turn exit (normal or exceptional), carrier-thread interrupted
-    status must be isolated/cleared before any subsequent execution runs on that
-    carrier (including handed-off teardown) and before releasing the carrier
-    thread. Any unhandled exception escaping a turn must unconditionally release
-    the **Single-Execution Permit** and preserve scheduler liveness for
-    remaining queued Permit Holders before propagating to the carrier scheduler
-    or configured **Backing Executor** (`[ENV-SCHED-1]`).
+* **Non-Blocking Safety, Mutual Non-Overlap, Interrupt Isolation & Exception
+  Escalation**:
+  * Permit-Sharing Callback Turns execute on a Virtual Thread that cooperatively
+    yields the **Single-Execution Permit** at **Suspension Points**
+    ([`core.md`](core.md) `[CORE-EXEC-2]`,
+    [`integration-assumptions.md`](../integration-assumptions.md) §2), and are
+    **strictly non-overlapping** with one another: at most one Permit-Sharing
+    Callback Turn is in-flight at any instant even across unmounts. Every turn
+    must obey **`Non-Blocking`** (`IA-SPI-5`; blocking delays subsequent turns
+    and tree termination, and waiting on Execution Tree termination or on work
+    requiring a subsequent Permit-Sharing Callback Turn self-deadlocks).
+  * Before entering and on every exit (normal or exceptional) of a turn, the
+    executing thread's interrupted status is isolated/cleared so interrupts
+    never leak across turns or back to the carrier thread (`IA-SPI-5`). Any
+    unexpected exception escaping a turn is isolated from the scheduler loop —
+    escalating unwrapped (`[CORE-FAIL-1]` #2) synchronously to the Execution
+    Tree's **Unhandled Exception Handler** as **Unhandled Callback Turn
+    Failure** (`[CORE-FAIL-4]` #3, `[ENV-ERR-1]`) before completing the turn
+    (and before Companion Attachment teardown and visible Execution Tree
+    termination) — unconditionally preserving scheduler liveness for remaining
+    queued Permit Holders.
 
 ### `[INTEROP-SPI-ATTACH-1]` Tree-Owned Companion Attachment
 
 Every **Execution Tree** (`[CORE-SCOPE-6]`) binds at most one thread-safe,
 tree-owned closeable **Companion Attachment**, provisioned eagerly on the
-initiating thread at tree creation by attachment providers and close hooks
-obeying `[ENV-HOOK-1]` (**Active Hook**, receiving the tree's **Captured
-Execution Tree Handle** and forbidden from re-entering Strands). Looking up the
-current Execution Tree's Companion Attachment is valid from any current Scope on
-that tree (returning absent when the tree has no bound attachment) and is
-synchronously rejected per [`core.md`](core.md) §1.4 when invoked outside any
-current Scope:
+initiating thread at tree creation by an attachment provider (receiving the
+tree's **Captured Execution Tree Handle**) and closed on launch rollback or tree
+teardown by its close hook — with both obeying `[ENV-HOOK-1]` (**Active Hook**)
+and [`integration-assumptions.md`](../integration-assumptions.md) `IA-SPI-5`.
+Looking up the current Execution Tree's Companion Attachment is valid from any
+current Scope on that tree (returning absent when the tree has no bound
+attachment) and is synchronously rejected per [`core.md`](core.md) §1.4 when
+invoked outside any current Scope:
 
-* **Provisioning Precedence & Launch-Failure Rollback**: Synchronous tree-launch
-  preconditions (required argument validation per [`core.md`](core.md) §1.4,
-  Environment resolution, and `[CORE-EXEC-1]`/`[ENV-SCHED-1]` fail-closed
-  scheduling checks) run **before** attachment provisioning. Until attachment
-  provisioning completes and initial launch commits, submissions on the
-  pre-launch **Captured Execution Tree Handle** perform **Conditional Submission
-  Refusal** (so external threads can neither observe an unpublished attachment
-  nor race with launch-failure rollback). Across both providers below, returning
-  absent binds no attachment, and throwing transitions the unlaunched Execution
-  Tree irreversibly to *Terminated* before synchronously rejecting tree creation
-  ([`core.md`](core.md) §1.4; if provisioning throws after Logical Context
-  capture, `[ENV-CTX-1]` #1 **discard/release** runs). If any post-provisioning
-  synchronous launch failure occurs (such as Logical Context capture throwing,
-  Virtual Thread creation failure, or **Backing Executor** rejection per
-  `[ENV-SCHED-1]`), the unlaunched Execution Tree transitions irreversibly to
-  *Terminated* **before** the newly created attachment is synchronously closed
-  and launch rejects (attaching any close throw as suppressed per
-  `[CORE-FAIL-4]` #1):
+* **Provisioning Precedence, Launch Order & Launch-Failure Rollback**:
+  Synchronous Execution Tree launch phase ordering and launch-failure rollback
+  follow `[CORE-SCOPE-6]` #1 (`IA-SPI-5`): attachment provisioning runs after
+  `[ENV-CTX-1]` #1 Logical Context capture and before initial launch commit, and
+  provisioning plus initial launch commit *happen-before* the initial Main
+  Top-Level Scope begins `[CORE-EXEC-6]` execution and before launch returns
+  (and therefore before any attachment lookup or close). Across both providers
+  below, returning absent binds no attachment, and throwing synchronously
+  rejects tree creation (`[CORE-SCOPE-6]` #1, `[ENV-CTX-1]` #1). On
+  post-provisioning synchronous launch failure, Strands closes the newly created
+  attachment **once** per `[CORE-SCOPE-6]` #1 and `IA-SPI-5`:
   1. **Tree-Owned Environment Attachment**: Consulted when starting an Execution
      Tree (`[CORE-SCOPE-6]`) whose resolved Environment configures an attachment
-     provider (unconfigured in the built-in minimal Environment per
-     `[ENV-DEFAULT-2]` and forwarded as part of the atomic platform bundle on a
-     **Single-Base Policy Overlay** per `[ENV-DEFAULT-1]`). Because nested
-     Execution Trees inherit their enclosing Scope's Environment
+     provider (`[ENV-DEFAULT-1]`, `[ENV-DEFAULT-2]`). Configuring an attachment
+     provider over a base Environment returns an immutable derived Environment
+     mirroring `[ENV-DEFAULT-1]` — forwarding all other hooks to the base
+     Environment, replacing (rather than composing with) any inner provider,
+     preserving the configured provider across subsequent **Single-Base Policy
+     Overlays**, and synchronously rejecting null arguments
+     ([`core.md`](core.md) §1.4).
+     Because nested Execution Trees inherit their enclosing Scope's Environment
      (`[ENV-DEFAULT-1]`, `[CORE-EXEC-4]`), an Environment attachment provider
      must be a **reusable per-tree factory** (creating a fresh attachment per
      tree or returning absent, never binding a single mutable attachment
@@ -187,7 +225,10 @@ current Scope:
      Execution Trees whose resolved Environment does not configure (1), via at
      most one process-wide default attachment provider keyed by a required
      non-null, non-blank framework identifier (missing/null/blank identifiers
-     are synchronously rejected per [`core.md`](core.md) §1.4):
+     are synchronously rejected per [`core.md`](core.md) §1.4). Registration,
+     replacement, deregistration, and tree-start lookup are thread-safe and
+     atomic, with registration *happening-before* any tree-start lookup that
+     observes that provider:
      * **Newly Started Trees Only**: Registering or clearing the process-wide
        default provider applies **strictly to newly started Execution Trees**
        and never mutates, initializes, or replaces attachments on already-
@@ -199,94 +240,72 @@ current Scope:
        (clearing when unclaimed is a no-op); registering or clearing under a
        distinct framework identifier while another framework identifier holds
        the claim is synchronously rejected ([`core.md`](core.md) §1.4).
-* **Teardown Ordering, Happens-Before & Single Close**: Completion of
-  `[CORE-EXEC-6]` stages 1–4 for all Top-Level Scopes and every executed
-  **Permit-Sharing Callback Turn** (`[INTEROP-SPI-PAIRED-1]`) *happens-before*
-  (`[CORE-EXEC-3]`) Companion Attachment close. When the last Top-Level Scope
-  finishes, the Execution Tree transitions to *Terminated* (`[CORE-SCOPE-6]`
-  #2) and closes any tree-owned attachment **at most once** (**Active Hook**,
-  serialized under the Single-Execution Permit) — delivering any resulting
-  `[ENV-ERR-1]` escalation synchronously — **before** that last Top-Level Scope
-  commits visible *Terminated* (`[CORE-SCOPE-6]` #2, `[CORE-SCOPE-7]`). Except
-  during synchronous post-provisioning launch-failure rollback above (where
-  close throws attach as suppressed per `[CORE-FAIL-4]` #1), any exception
+* **Teardown Ordering, Happens-Before & Single Close**: Every Top-Level Scope's
+  `[CORE-EXEC-6]` stages 1–4 and `[ENV-OBS-1]` completion event — together with
+  the `[CORE-SCOPE-6]` #3 *Active* → *Terminated* transition and every executed
+  **Permit-Sharing Callback Turn** (`[INTEROP-SPI-PAIRED-1]`) — *happen-before*
+  (`[CORE-EXEC-3]`) single Companion Attachment close during `[CORE-EXEC-6]`
+  #5's off-Virtual-Thread post-exit finalization (`IA-SPI-5`), which
+  *happens-before* visible *Terminated* (`[CORE-EXEC-3]` #2). Except during
+  synchronous post-provisioning launch-failure rollback above, any exception
   thrown when closing a tree-owned attachment during teardown is isolated from
-  callers and External Completion Handles (preserving the current thread's
-  interrupted condition if set) and escalated unwrapped (`[CORE-FAIL-1]` #2) to
-  the Execution Tree's **Unhandled Exception Handler** as **Companion Attachment
-  Close Failure** (`[CORE-FAIL-4]` #3, `[ENV-ERR-1]`).
+  callers and External Completion Handles and escalated unwrapped
+  (`[CORE-FAIL-1]` #2) synchronously to the Execution Tree's **Unhandled
+  Exception Handler** as **Companion Attachment Close Failure**
+  (`[CORE-FAIL-4]` #3, `[ENV-ERR-1]`) before visible *Terminated*.
 
 ### `[INTEROP-SPI-TOPLEVEL-1]` Independent Top-Level Scopes
 
 External frameworks and background-work facilities may conditionally capture a
 **Captured Execution Tree Handle** (or read the current immutable
-**Environment**) from any **current Scope** (including a *Shutting Down* Scope,
-whose enclosing Execution Tree remains *Active*; returning absent outside any
-current Scope):
+**Environment**) from any **current Scope** — including a *Shutting Down*
+Scope, whose enclosing Execution Tree remains *Active* — returning absent
+outside any current Scope:
 
-* **Conditional Independent Top-Level Scope Launch**: When the target Execution
-  Tree is not yet *Active* (`[INTEROP-SPI-ATTACH-1]`) or is *Terminated*
-  (`[CORE-SCOPE-6]` #2), submission performs **Conditional Submission Refusal**.
-  While *Active*, submission captures the **submitting thread's** active Logical
-  Context at submission time (`[ENV-CTX-1]` #1, matching direct `[CORE-SCOPE-7]`
-  Top-Level Scope launches) **before** registering the active Top-Level Scope
-  (so a capture throw rejects without mutating Execution Tree state, and a
-  concurrent tree termination during capture performs **Conditional Submission
-  Refusal** per §1), then atomically opens an **Independent Top-Level Scope**
-  (`[CORE-SCOPE-7]`, obeying `[CORE-SCOPE-6]` #1–#2 peer isolation), runs
-  `[CORE-EXEC-6]` with that captured context installed, and returns a unified
-  **External Completion Handle** (`[CORE-SCOPE-7]`).
-* **Post-Registration Launch-Failure Rollback**: If any synchronous launch
-  failure occurs after registering the active Top-Level Scope (for example,
-  Virtual Thread creation or custom **Backing Executor** submission per
-  `[ENV-SCHED-1]`), submission synchronously rejects, executes `[ENV-CTX-1]` #1
-  **discard/release**, and rolls back the active Top-Level Scope registration
-  without emitting `[ENV-OBS-1]` events. If that rollback leaves no other
-  Top-Level Scopes active on the already-started tree, the Execution Tree
-  transitions irreversibly to *Terminated* immediately (obeying `[ENV-SCHED-1]`
-  and `[INTEROP-SPI-PAIRED-1]` Backing Executor quiescence) and performs
-  rollback teardown — in-flight Backing Executor drain and closing any
-  tree-owned Companion Attachment (routing any close failure via
-  `[INTEROP-SPI-ATTACH-1]` teardown escalation) — serialized under the target
-  tree's **Single-Execution Permit** without submitting to any **Backing
-  Executor**: if the target tree's permit is currently held by any active
-  **Permit Holder**, teardown (both in-flight Backing Executor drain and any
-  Companion Attachment close) hands off to run under that permit immediately
-  after that Permit Holder exits (normally or exceptionally) and before it
-  releases the permit (completing asynchronously at that Permit Holder exit
-  boundary to avoid cross-tree blocking while preserving
-  `[INTEROP-SPI-PAIRED-1]` and `[INTEROP-SPI-ATTACH-1]` *happens-before*);
-  otherwise teardown completes synchronously before the rejected call throws.
+* **Conditional Independent Top-Level Scope Launch**: Performs **Conditional
+  Submission Refusal** once *Terminated* (§1). While *Active*, submission
+  captures the **submitting thread's** active Logical Context at submission time
+  (`[ENV-CTX-1]` #1, matching direct `[CORE-SCOPE-7]` Top-Level Scope launches;
+  capture throw or null return synchronously rejects without mutating Execution
+  Tree state) **before** registering the active Top-Level Scope; atomically
+  verifies the Execution Tree is still *Active* and registers the active
+  Top-Level Scope (performing **Conditional Submission Refusal** per §1 with
+  `[ENV-CTX-1]` #1 **discard/release** if *Terminated* concurrently); and then
+  launches an **Independent Top-Level Scope** (`[CORE-SCOPE-7]`, obeying
+  `[CORE-SCOPE-6]` #2–#3 peer isolation; mid-tree **Backing Executor**
+  rejections follow `[ENV-SCHED-1]`) to execute `[CORE-EXEC-6]` with that
+  captured context and returns a unified **External Completion Handle**
+  (`[CORE-SCOPE-7]`).
 
-### `[INTEROP-SPI-DISCOVERY-1]` Pure Out-of-Scope Ambient Execution Tree Discovery
+### `[INTEROP-SPI-DISCOVERY-1]` Pure External-Thread Ambient Execution Tree Discovery
 
-Strands separates **server-framework context binding** from **out-of-Scope
-read-only discovery** so portable adapters can rejoin an active request tree
-without coupling the core SPI to any specific server or RPC framework:
+Strands separates **server-framework context binding** from
+**`External-Thread` read-only discovery** so portable adapters can rejoin an
+active request tree without coupling the core SPI to any specific server or RPC
+framework:
 
 * **Framework-Owned Binding (No Core Write Hook)**: Strands does not define a
   request-binding write hook in the core SPI. A host server framework starts a
   standard Execution Tree (`[CORE-SCOPE-6]`), binds its **Captured Execution
   Tree Handle** (`[INTEROP-SPI-TOPLEVEL-1]`) into its native platform/request
   context, and exposes it read-only through its **Environment**'s optional
-  out-of-Scope ambient Execution Tree lookup hook (a companion-specification
-  **Active Hook** obeying `[ENV-HOOK-1]`, `[ENV-DEFAULT-1]`, and
-  `[ENV-DEFAULT-2]`, with one narrow `[ENV-HOOK-1]` re-entrancy exemption: the
-  lookup hook may forward acyclically to an explicit delegate Environment's
-  ambient lookup, while Default-Environment ambient lookup and all other Strands
-  re-entry remain forbidden).
-* **Pure Out-of-Scope Lookup**: Supplying null for an explicit Environment is
-  synchronously rejected **before** checking Scope state ([`core.md`](core.md)
-  §1.4), and invoking ambient Execution Tree lookup while inside **any**
-  current Scope (*Open* or *Shutting Down*) is synchronously rejected **before**
-  consulting an explicit Environment or (when no Environment is supplied)
-  triggering `[ENV-DEFAULT-2]` Default Environment resolution. Outside any
-  current Scope, an adapter queries
-  the explicit Environment if provided or `[ENV-DEFAULT-1]`'s Default
-  Environment otherwise, receiving an optional **Captured Execution Tree
-  Handle** (absent if no Ambient Execution Tree is bound; any `[ENV-DEFAULT-2]`
-  Default Environment resolution failure or lookup hook exception propagates
-  synchronously to the caller).
+  **`External-Thread`** ambient Execution Tree lookup hook — a
+  companion-specification **Active Hook** obeying `[ENV-HOOK-1]`,
+  `[ENV-DEFAULT-1]`, `[ENV-DEFAULT-2]`, and `IA-SPI-4`. As a narrow re-entrancy
+  exemption, the lookup hook may forward acyclically to an explicit delegate
+  Environment's ambient lookup, while Default-Environment ambient lookup and all
+  other Strands re-entry outside `IA-SPI-4`'s **`Any-Thread`** ·
+  **`Non-Suspending`** baseline remain forbidden.
+* **Pure External-Thread Lookup**: Required argument validation runs first
+  ([`core.md`](core.md) §1.4), and invoking ambient Execution Tree lookup while
+  inside **any** current Scope (*Open* or *Shutting Down*) is synchronously
+  rejected **before** consulting an explicit Environment or (when no Environment
+  is supplied) triggering `[ENV-DEFAULT-2]` Default Environment resolution.
+  Outside any current Scope, an adapter queries the explicit Environment if
+  provided or `[ENV-DEFAULT-1]`'s Default Environment otherwise, receiving an
+  optional **Captured Execution Tree Handle** — absent if no Ambient Execution
+  Tree is bound, while `[ENV-DEFAULT-2]` or `[ENV-HOOK-1]` failures
+  synchronously reject the lookup.
 * **Explicit Call-Site Shutdown & Fallback Policy**: Because discovery is pure,
   the calling adapter explicitly owns what to do when ambient lookup is empty or
   when launching an **Independent Top-Level Scope** (`[INTEROP-SPI-TOPLEVEL-1]`)

@@ -61,7 +61,7 @@ public final class CheckoutIntegrationTest {
 
 ---
 
-## 2. Out-of-Strands-Scope Imperative Runs (`StrandsRule`) & Inline `StrandsAsserts` (`[TEST-RULE-2..3]`)
+## 2. External-Thread Imperative Runs (`StrandsRule`) & Inline `StrandsAsserts` (`[TEST-RULE-2..3]`)
 
 ### `[TEST-RULE-3]` `run`, `runVoid`, `assertRunFails` & `StrandsAsserts.assertStrandFails`
 
@@ -85,8 +85,8 @@ public final class FailureAssertionExamplesTest {
     Strand<String> failed = Strands.async(() -> { throw new IOException("boom"); });
     FailedTaskException wrapped = assertThrows(FailedTaskException.class, failed::await);
     assertThat(wrapped).hasCauseThat().isInstanceOf(IOException.class);
-    // Note: StrandsRule Test Harness Failures ([TEST-RULE-2] #3, [TEST-RULE-4]) are
-    // never matched by either assertStrandFails or assertRunFails ([TEST-RULE-3] #2-#3).
+    // Note: use strands.assertRunFails ([TEST-RULE-3] #2) when asserting failures on
+    // StrandsRule launches so Test Harness Failures are never matched (IA-EXT-7).
   }
 
   @Test
@@ -103,7 +103,7 @@ public final class FailureAssertionExamplesTest {
     strands.runVoid(() -> Strands.launch(() -> ran.set(true)));
     assertThat(ran.get()).isTrue();
 
-    // 4. Out-of-Strands-Scope single-lambda failure assertion (accepts void and value-returning
+    // 4. External-Thread single-lambda failure assertion (accepts void and value-returning
     //    expressions via ThrowingRunnable, excludes harness failures, and checks expectations):
     IOException io = strands.assertRunFails(IOException.class, () -> {
       throw new IOException("disk full");
@@ -116,7 +116,7 @@ public final class FailureAssertionExamplesTest {
     assertThat(iae).isNotNull();
 
     // 5. Nested imperative calls inside an active Scope are synchronously rejected
-    //    (in-Scope callers use Strands.scope/concurrent directly, or
+    //    (Strands-Thread callers use Strands.scope/concurrent directly, or
     //    StrandsAsserts.assertStrandFails for failure assertions):
     strands.runVoid(() ->
         assertThrows(IllegalStateException.class, () -> strands.run(() -> "nested")));
@@ -204,7 +204,7 @@ public final class UnhandledEscalationTest {
     });
 
     // 2. assertRunFails enforces unmet expectations after matching the expected failure
-    //    type (see [TEST-RULE-4] for full five-level failure precedence):
+    //    type (see [TEST-RULE-4] for full four-level failure precedence):
     strands.expectUnhandledException(
         Environment.UnhandledSource.UNDELIVERED_STRAND_OUTCOME,
         UndeliveredStrandOutcomeException.class);

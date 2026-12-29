@@ -24,5 +24,8 @@
   semantic contracts and invariants.
 * [**API Design & Java Surface Binding**](../api-design.md): Concrete Java
   types, method signatures, and configuration hooks.
+* [**Integration Assumptions & Non-Goals**](../integration-assumptions.md):
+  External JDK/platform preconditions (`IA-EXT-*`), SPI boundaries (`IA-SPI-*`),
+  and policy postures.
 * [**Reference Hub**](../index.md): Overview of all Strands reference
   documents.

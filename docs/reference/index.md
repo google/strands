@@ -1,7 +1,7 @@
 # Strands Reference
 
 This directory contains the technical reference documentation for **Strands**
-(`com.google.async.strands`), organized into five reference documents:
+(`com.google.async.strands`), organized into six reference documents:
 
 ## Reference Documents
 
@@ -9,6 +9,10 @@ This directory contains the technical reference documentation for **Strands**
     contracts and behavioral invariants (`[CORE-*]`, `[ENV-*]`,
     `[INTEROP-SPI-*]`, `[STREAM-*]`, `[COMP-*]`, `[TEST-RULE-*]`).
     Authoritative whenever any other document differs.
+*   [**Integration Assumptions & Non-Goals**](integration-assumptions.md):
+    Policy postures, external JDK/platform behavioral expectations
+    (`IA-EXT-*`), and Strands SPI enforcement vs. non-defense boundaries
+    (`IA-SPI-*`).
 *   [**API Design & Java Surface Binding**](api-design.md): Concrete Java types,
     method signatures, `Result<T>` combinators, `Environment` discovery, and
     `StrandsInterop`.

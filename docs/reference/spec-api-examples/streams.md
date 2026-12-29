@@ -42,19 +42,23 @@ try (Stream<Row> rows = largeBuffer.fromEmitter(emitter -> {
   rows.forEach(this::process);
 }
 
-// Strands-owned Scoped Streams are strictly sequential and reject parallel() synchronously;
-// Emitter.emit(...) enforces Producer Child Scope downward visibility, closed-stream
-// interruption, and pre-buffering interrupt checks even below capacity:
+// Strands-owned Scoped Streams are strictly sequential and reject parallel
+// evaluation at or before traversal start; Emitter.emit(...) enforces Producer
+// Child Scope downward visibility, closed-stream interruption, and
+// pre-buffering interrupt checks even below capacity:
 try (Stream<String> emitted = StrandStreams.fromEmitter(emitter -> {
   Thread.currentThread().interrupt(); // Pre-interrupted emitter throws IE before buffering
   assertThrows(InterruptedException.class, () -> emitter.emit("never-buffered"));
   assert !Thread.currentThread().isInterrupted(); // Flag cleared on throw; stream stays open
   emitter.emit("a");
 })) {
-  assertThrows(UnsupportedOperationException.class, emitted::parallel);
   List<String> items = emitted.toList();
   assert items.equals(List.of("a"));
   assertThrows(IllegalStateException.class, emitted::toList); // Single-traversal only
+}
+
+try (Stream<String> parallel = StrandStreams.fromEmitter(emitter -> emitter.emit("a"))) {
+  assertThrows(UnsupportedOperationException.class, () -> parallel.parallel().toList());
 }
 ```
 
@@ -98,7 +102,7 @@ try (Stream<String> blocking = StrandStreams.fromEmitter(emitter -> awaitNextPag
 }
 ```
 
-### `[STREAM-EMIT-4]` Unscoped Joining `close()`, Short-Circuiting & Self-Close Rejection
+### `[STREAM-EMIT-4]` Scoped Joining `close()`, Short-Circuiting & Self-Close Rejection
 
 ```java
 // 1. Short-circuiting with try-with-resources: joining close() cancels producer,
@@ -115,31 +119,36 @@ try (Stream<Integer> rows = StrandStreams.fromEmitter(emitter -> {
 } // close() joins producer uninterruptibly and returns normally.
 
 // 2. Unexpected unwinding cleanup failure routes uniformly via Owning Scope
-//    [CORE-SCOPE-4] Part 2 (UNDELIVERED_CANCELLATION_CLEANUP_FAILURE on normal
-//    Scope exit, or suppressed on exceptional Scope exit) - never thrown from close():
+//    [CORE-SCOPE-4] Part 2 (UNDELIVERED_CANCELLATION_CLEANUP_FAILURE on Normal
+//    Scope Exit, or attached/escalated on Exceptional Scope Exit) - never
+//    thrown from close():
 try (Stream<Integer> rows = StrandStreams.fromEmitter(emitter -> {
   try {
     emitter.emit(1);
     emitRemainingPages(emitter); // Interrupted when try-with-resources closes early
   } finally {
-    throw new IllegalStateException("cursor close failed");
+    closeCursorOrThrow(); // Throws IllegalStateException("cursor close failed")
   }
 })) {
   rows.limit(1).toList();
 } // close() joins producer and returns; Owning Scope close reports "cursor close failed".
 
 // 3. Self-close from inside the Producer Child Scope is synchronously rejected
-//    with IllegalStateException before mutating stream state:
+//    with IllegalStateException (per IA-EXT-6, post-invalid-close Stream
+//    pipeline and close() behavior is unspecified -- e.g., a standard JDK
+//    Stream pipeline may mark itself closed and clear its close hook even when
+//    the close hook throws -- while Owning Scope close still guarantees
+//    Producer teardown):
 AtomicReference<Stream<String>> selfRef = new AtomicReference<>();
-try (Stream<String> self = StrandStreams.fromEmitter(emitter -> {
-  // Non-null: parent sets selfRef before yielding the permit in self.toList() ([CORE-EXEC-1]).
+Stream<String> self = StrandStreams.fromEmitter(emitter -> {
+  // Non-null: parent sets selfRef before yielding the permit in self.toList()
+  // (Self-Causal [STREAM-EMIT-1], [CORE-EXEC-1], [CORE-EXEC-3] #5).
   assertThrows(IllegalStateException.class, () -> selfRef.get().close());
   emitter.emit("ok");
-})) {
-  selfRef.set(self);
-  List<String> items = self.toList();
-  assert items.equals(List.of("ok"));
-}
+});
+selfRef.set(self);
+List<String> items = self.toList();
+assert items.equals(List.of("ok"));
 ```
 
 ---
@@ -158,7 +167,7 @@ try (Stream<Strand<String>> completed = StrandStreams.inCompletionOrder(slow, fa
   Optional<Strand<String>> first = completed.findFirst();
   assert first.orElseThrow() == fast;
   String fastValue = fast.await(); // Caller marks 'fast' Delivered
-} // close() is non-blocking and detaches listeners without cancelling 'slow'.
+} // Strands's close() teardown is non-joining and detaches listeners without cancelling 'slow'.
 
 // IMPORTANT: Because inCompletionOrder never mutates candidates, the caller
 // MUST still account for 'slow' before the Owning Scope exits:
@@ -250,7 +259,7 @@ Optional<String> firstCompleted = Stream.of("s1", "s2", "s3", "s4")
     .findFirst();
 ```
 
-### `[STREAM-GATHER-3]` Non-Starving Per-Element Deadlines & `Duration.ZERO`
+### `[STREAM-GATHER-3]` Non-Starving Per-Element Deadlines (`> 0` Required)
 
 ```java
 // 1. Each element's timeout starts ONLY after it acquires a concurrency slot
@@ -262,11 +271,22 @@ List<Result<String>> bounded = Stream.of("item-1", "item-2", "item-3")
         .mapToResult(this::fetchSlowLabel))
     .toList();
 
-// 2. Duration.ZERO is an immediate 0 ms per-element deadline (never "no timeout"):
-List<Result<String>> timedOut = Stream.of("instant-timeout")
-    .gather(StrandGatherers.configureGatherer()
-        .elementTimeout(Duration.ZERO)
-        .mapToResult(this::fetchSlowLabel))
-    .toList();
-assert timedOut.getFirst() instanceof Result.Failed<String>(TimeoutException _);
+// 2. Duration.ZERO (and negative durations) are rejected at configuration time:
+assertThrows(IllegalArgumentException.class, () ->
+    StrandGatherers.configureGatherer().elementTimeout(Duration.ZERO));
 ```
+
+---
+
+## Behaviors Intentionally Not Illustrated With Code
+
+The following normative rules in [`spec/streams.md`](../spec/streams.md) are
+timing- or GC-dependent invariants and are intentionally verified via
+conformance tests rather than inline user-facing code snippets:
+
+* **`[STREAM-EMIT-1]` #3 & `[STREAM-ORDER-1]` #4 Bounded Runtime Retention:**
+  Releasing completed stream buffers, Owning Scope tracking references, and
+  ancestor-Scope candidate listeners prior to Owning Scope exit.
+* **`[STREAM-EMIT-2]` #5 Multi-emitter backpressure wakeup handoff:** Unblocking
+  a remaining non-interrupted parked emitter when a woken sibling emitter aborts
+  on interruption while the stream remains open.
