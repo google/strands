@@ -1,5 +1,11 @@
 # Exception Handling and Failures in Strands
 
+> [!WARNING]
+> **Out of Date:** The Strands user guides are currently out of date as the
+> library is updated for clearer semantics and guarantees; some APIs and code
+> examples below no longer match current behavior. For current APIs and
+> semantics, consult the reference documentation and Javadocs.
+
 In Strands, structured concurrency ensures that all asynchronous work binds to a
 well-defined scope. Consequently, exceptions thrown in a Strand do not silently
 disappear. Strands propagates them through `strand.await()` or

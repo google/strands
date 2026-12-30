@@ -1,5 +1,11 @@
 # Interoperability in Strands
 
+> [!WARNING]
+> **Out of Date:** The Strands user guides are currently out of date as the
+> library is updated for clearer semantics and guarantees; some APIs and code
+> examples below no longer match current behavior. For current APIs and
+> semantics, consult the reference documentation and Javadocs.
+
 When adopting Strands, you often interact with existing asynchronous
 primitives, such as `ListenableFuture`, `CompletableFuture`, or callbacks.
 Strands bridges in both directions, ensuring you can incrementally adopt

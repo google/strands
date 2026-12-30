@@ -1,5 +1,11 @@
 # Strands Style Guide and Best Practices
 
+> [!WARNING]
+> **Out of Date:** The Strands user guides are currently out of date as the
+> library is updated for clearer semantics and guarantees; some APIs and code
+> examples below no longer match current behavior. For current APIs and
+> semantics, consult the reference documentation and Javadocs.
+
 Because Strands runs on Java Virtual Threads with a single-execution guarantee
 per root scope, many habits carried over from callback frameworks
 (`CompletableFuture`, `ListenableFuture`, reactive streams) or raw
